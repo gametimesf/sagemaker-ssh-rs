@@ -1,0 +1,89 @@
+name: Release Please
+
+on:
+  push:
+    branches: [main]
+
+permissions:
+  contents: write
+  pull-requests: write
+
+jobs:
+  release-please:
+    runs-on: ubuntu-latest
+    outputs:
+      release_created: ${{ steps.release.outputs.release_created }}
+      tag_name: ${{ steps.release.outputs.tag_name }}
+    steps:
+      - uses: googleapis/release-please-action@v4
+        id: release
+        with:
+          release-type: rust
+          manifest-file: .release-please-manifest.json
+          config-file: release-please-config.json
+
+  build:
+    needs: release-please
+    if: ${{ needs.release-please.outputs.release_created }}
+    strategy:
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-musl
+            os: ubuntu-latest
+            daemon: true
+          - target: aarch64-unknown-linux-musl
+            os: ubuntu-latest
+            daemon: true
+          - target: aarch64-apple-darwin
+            os: macos-latest
+            daemon: false
+          - target: x86_64-apple-darwin
+            os: macos-latest
+            daemon: false
+    runs-on: ${{ matrix.os }}
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Install musl tools
+        if: contains(matrix.target, 'musl')
+        run: sudo apt-get update && sudo apt-get install -y musl-tools
+
+      - name: Install cross
+        if: contains(matrix.target, 'musl')
+        run: cargo install cross --git https://github.com/cross-rs/cross
+
+      - name: Build proxy (native)
+        if: ${{ !contains(matrix.target, 'musl') }}
+        run: cargo build --release --target ${{ matrix.target }} -p baseline-ssh-proxy
+
+      - name: Build proxy (cross)
+        if: contains(matrix.target, 'musl')
+        run: cross build --release --target ${{ matrix.target }} -p baseline-ssh-proxy
+
+      - name: Build daemon (cross)
+        if: ${{ matrix.daemon && contains(matrix.target, 'musl') }}
+        run: cross build --release --target ${{ matrix.target }} -p baseline-ssh
+
+      - name: Package proxy
+        run: |
+          cd target/${{ matrix.target }}/release
+          tar czf ${{ github.workspace }}/baseline-ssh-proxy-${{ matrix.target }}.tar.gz baseline-ssh-proxy
+
+      - name: Package daemon
+        if: ${{ matrix.daemon }}
+        run: |
+          cd target/${{ matrix.target }}/release
+          tar czf ${{ github.workspace }}/baseline-ssh-${{ matrix.target }}.tar.gz baseline-ssh
+
+      - name: Upload release assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          for f in *.tar.gz; do
+            gh release upload ${{ needs.release-please.outputs.tag_name }} "$f"
+          done
