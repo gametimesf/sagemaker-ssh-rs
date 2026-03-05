@@ -1,3 +1,11 @@
+//! Environment variable persistence for SSH sessions.
+//!
+//! SageMaker containers set env vars (like `SM_CHANNEL_*`, Conda paths) that
+//! are visible to the entrypoint but not to SSH sessions. We snapshot the
+//! environment to `/etc/environment` so that PAM populates SSH shells with the
+//! same variables. The blocklist matches the original `sm-save-env` script to
+//! avoid overriding standard shell vars like `HOME` or `PWD`.
+
 use std::io::Write;
 
 /// Blocklist of env vars to exclude from /etc/environment.

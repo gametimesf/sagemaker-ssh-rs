@@ -1,5 +1,16 @@
+//! FQDN parsing for SageMaker instance addressing.
+//!
+//! SageMaker instances are addressed with dot-separated names ending in `.sagemaker`.
+//! The FQDN encodes the app name, space/user profile, domain ID, and resource type,
+//! allowing the proxy to resolve the correct SSM managed instance without extra config.
+//!
+//! See [`parse`] for supported formats.
+
 use thiserror::Error;
 
+/// The type of SageMaker resource, determined by the second-to-last segment of the FQDN.
+/// Each type maps to a different ARN pattern in SSM tags, which is how the proxy
+/// distinguishes a Studio app from a training job even when they share a resource name.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ResourceType {
     Studio,
@@ -53,11 +64,15 @@ impl std::fmt::Display for ResourceType {
     }
 }
 
-/// Parsed FQDN components.
+/// Parsed FQDN components. Fields are optional because shorter FQDN formats
+/// omit parts -- a 2-part FQDN like `studio.sagemaker` has no app, space, or domain.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ParsedFqdn {
+    /// The SageMaker app or job name (e.g. "default", "my-training-job").
     pub app_name: Option<String>,
+    /// Studio space or user profile name. Only present in 5-part FQDNs.
     pub space_name: Option<String>,
+    /// SageMaker domain ID (e.g. "d-abc123"). Present in 4+ part FQDNs.
     pub domain_id: Option<String>,
     pub resource_type: ResourceType,
 }

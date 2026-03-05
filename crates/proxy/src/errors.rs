@@ -1,3 +1,9 @@
+//! Typed proxy errors with user-facing diagnostics.
+//!
+//! Each error variant includes an actionable hint and, when applicable, a
+//! CloudWatch console URL so the user can inspect container-side logs without
+//! having to construct the URL manually.
+
 use baseline_ssh_shared::aws::studio_cloudwatch_url;
 use thiserror::Error;
 

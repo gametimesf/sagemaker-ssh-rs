@@ -1,3 +1,20 @@
+//! SSM instance discovery and resolution.
+//!
+//! Queries AWS SSM for managed instances tagged by baseline-ssh, then filters
+//! and ranks them to find the best match for a given FQDN. The resolution
+//! strategy differs by resource type:
+//!
+//! - **Studio**: Filter by ARN marker (`:app/`), then narrow by domain_id,
+//!   space_name, and app_name in the ARN. This is needed because a single
+//!   account can have many Studio apps with the same resource name across
+//!   different domains and spaces.
+//! - **Non-Studio** (training, processing, etc.): Filter by ARN marker and
+//!   match resource name directly. These are simpler because job names are
+//!   unique within a resource type.
+//!
+//! When multiple candidates match, the most recently registered instance wins
+//! (highest `SSHTimestamp`), which gives LRU-like behavior for restarts.
+
 use std::collections::HashMap;
 
 use anyhow::{Context, Result};
@@ -52,6 +69,10 @@ impl SsmInstance {
 }
 
 /// Fetch all managed instances and their tags from SSM.
+///
+/// Note: This makes N+1 API calls (1 paginated DescribeInstanceInformation +
+/// 1 ListTagsForResource per instance). For targeted lookups, prefer
+/// [`find_instances_by_resource`] which uses server-side tag filtering.
 pub async fn list_all_instances(client: &ssm::Client) -> Result<Vec<SsmInstance>> {
     let mut instances = Vec::new();
     let mut next_token: Option<String> = None;
@@ -117,7 +138,10 @@ pub async fn list_all_instances(client: &ssm::Client) -> Result<Vec<SsmInstance>
     Ok(instances)
 }
 
-/// Fetch instances using SSM tag filters for a specific resource name (optimized path).
+/// Fetch instances using SSM tag filters for a specific resource name.
+///
+/// This is the optimized path used when we know the resource name from the FQDN.
+/// Server-side tag filtering reduces the result set before we fetch tags per instance.
 pub async fn find_instances_by_resource(
     client: &ssm::Client,
     resource_name: &str,
@@ -233,6 +257,7 @@ pub fn resolve_instance(instances: &[SsmInstance], fqdn: &ParsedFqdn) -> Option<
 }
 
 /// Filter instances that are expired (offline + older than max_age_seconds).
+/// When `max_age_seconds` is 0, all offline instances are returned regardless of age.
 pub fn expired_instances(instances: &[SsmInstance], max_age_seconds: u64) -> Vec<&SsmInstance> {
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)

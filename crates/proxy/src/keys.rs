@@ -1,3 +1,10 @@
+//! SSH key generation and transfer.
+//!
+//! Manages an ECDSA-521 keypair at `~/.ssh/sagemaker-ssh-gw`. Keys are reused
+//! within a configurable TTL to avoid unnecessary churn, but regenerated if stale.
+//! The public key is transferred to the target instance via SSM RunCommand
+//! (not S3), keeping the dependency footprint minimal.
+
 use std::path::Path;
 use std::time::{Duration, SystemTime};
 
@@ -28,6 +35,7 @@ pub fn ensure_keypair(key_path: &Path, ttl_minutes: u64) -> Result<String> {
     let _ = std::fs::remove_file(key_path);
     let _ = std::fs::remove_file(&pub_path);
 
+    // ECDSA-521 chosen to match the original sagemaker-ssh-helper behavior.
     let status = std::process::Command::new("ssh-keygen")
         .args([
             "-t", "ecdsa",

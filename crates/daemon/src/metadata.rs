@@ -1,3 +1,14 @@
+//! SageMaker resource detection and IAM role resolution.
+//!
+//! SageMaker doesn't provide a uniform metadata API across resource types.
+//! Studio apps and Notebooks write `resource-metadata.json`, Processing jobs
+//! write `processingjobconfig.json`, and Training/Transform jobs expose env
+//! vars. We probe each source in priority order (matching the original
+//! `sm-init-ssm` script) and return the first hit.
+//!
+//! The IAM role resolution (`resolve_role_suffix`) follows a similar cascade
+//! to find the execution role needed for SSM activation registration.
+
 use anyhow::{Context, Result};
 use serde::Deserialize;
 

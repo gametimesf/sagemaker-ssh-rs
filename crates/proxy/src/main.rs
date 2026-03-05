@@ -1,3 +1,11 @@
+//! baseline-ssh-proxy: local-side SSH proxy for SageMaker via SSM.
+//!
+//! Two-phase design separates expensive setup (key transfer, instance resolution)
+//! from the fast tunnel path (pure exec into `aws ssm start-session`). This is
+//! critical because SSH's ProxyCommand runs on every connection, and VS Code /
+//! Cursor open 5+ parallel channels. If each did full setup, they'd race on the
+//! keypair and timeout.
+
 mod credentials;
 mod errors;
 mod instance;
@@ -205,12 +213,15 @@ fn which(binary: &str) -> Option<std::path::PathBuf> {
         })
 }
 
+/// SSH ProxyCommand handler. Replaces this process with `aws ssm start-session`.
+/// This is intentionally minimal -- no API calls, no key management, just exec.
 fn cmd_tunnel(instance_id: &str, region: Option<&str>) -> Result<()> {
     let region = region
         .map(|r| r.to_string())
         .or_else(baseline_ssh_shared::aws::detect_region)
         .ok_or(ProxyError::RegionUndetermined)?;
 
+    // exec() replaces this process entirely; it only returns on error.
     let err = exec::Command::new("aws")
         .args(&[
             "ssm",
@@ -363,8 +374,8 @@ async fn cmd_cleanup(
     Ok(())
 }
 
-// --- helpers ---
-
+/// Resolve AWS SDK config, assuming a cross-account role if the FQDN contains
+/// a domain_id that maps to a known domain in a different account.
 async fn resolve_sdk_config(
     config: &Config,
     parsed: &fqdn::ParsedFqdn,
@@ -381,6 +392,12 @@ async fn resolve_sdk_config(
     Ok(credentials::default_config(&region).await)
 }
 
+/// Poll SSM for a matching instance, retrying until timeout.
+///
+/// The instance may not exist yet if the container just started and the daemon
+/// hasn't finished SSM registration. With timeout=0, returns immediately on
+/// miss (used by `resolve`). With timeout>0, retries at `retry_interval`
+/// until found or deadline (used by `setup`).
 async fn resolve_with_retry(
     client: &ssm::Client,
     parsed: &fqdn::ParsedFqdn,

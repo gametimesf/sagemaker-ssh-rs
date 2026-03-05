@@ -1,3 +1,8 @@
+//! AWS utility functions shared between proxy and daemon.
+//!
+//! ARN parsing, cross-account role construction, region detection, and
+//! CloudWatch console URL generation.
+
 use thiserror::Error;
 
 #[derive(Debug, Error)]
@@ -57,6 +62,7 @@ pub fn studio_cloudwatch_url(region: &str, domain_id: &str, space_name: &str) ->
     )
 }
 
+/// Double-encode for CloudWatch console URLs (the console expects `$252F` for `/`).
 fn urlencoded(s: &str) -> String {
     s.replace('/', "$252F").replace(':', "$253A")
 }

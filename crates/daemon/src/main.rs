@@ -1,3 +1,17 @@
+//! baseline-ssh daemon: container-side SSH + SSM agent lifecycle manager.
+//!
+//! Runs inside SageMaker containers (Studio, Notebook, Training, Processing,
+//! Transform). Orchestrates a multi-step startup sequence:
+//!
+//! 1. `configure` — patch sshd_config, write SSM agent config, create sudoers
+//! 2. `set-owner` — record the IAM user who owns this instance (for proxy-side
+//!    filtering via the `SSHOwner` tag)
+//! 3. `start` — launch sshd, create an SSM activation, register the agent, and
+//!    run it in the foreground until SIGTERM/SIGINT
+//!
+//! The `wait` subcommand supports training/processing jobs that need to block
+//! the entrypoint until a user connects via SSH.
+
 mod env;
 mod metadata;
 
@@ -47,8 +61,12 @@ enum WaitAction {
     Stop,
 }
 
+/// Path matches sagemaker-ssh-helper's marker so existing Dockerfiles that
+/// check for this file continue to work.
 const MARKER_FILE: &str = "/opt/sagemaker-ssh-helper/.ssh-configured";
+/// Written by `set-owner`, read at `start` to tag the SSM instance.
 const OWNER_FILE: &str = "/root/.sm-ssh-owner";
+/// Touched by `wait stop` to unblock a `wait for` loop.
 const WAIT_SIGNAL: &str = "/tmp/baseline-ssh-wait-stopped";
 
 fn main() {
@@ -149,6 +167,12 @@ fn cmd_configure() -> Result<()> {
     Ok(())
 }
 
+/// Patch sshd_config: filter out conflicting directives, then append ours.
+///
+/// sshd uses first-match semantics, so simply appending wouldn't override an
+/// existing `PermitRootLogin no`. Instead we strip any existing instances of
+/// the directives we care about, then append our block at the end. The marker
+/// comment is also stripped to ensure idempotent re-application.
 fn patch_sshd_config(input: &str) -> String {
     let filtered: Vec<&str> = input
         .lines()

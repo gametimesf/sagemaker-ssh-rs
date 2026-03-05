@@ -1,5 +1,9 @@
-/// SSM tag keys used for instance discovery and ownership tracking.
-/// These MUST match the original sagemaker-ssh-helper tags exactly.
+//! SSM tag constants for instance discovery and ownership tracking.
+//!
+//! Every SSM managed instance created by baseline-ssh is tagged with these keys.
+//! The proxy uses them to discover and filter instances. These key names MUST
+//! match the original sagemaker-ssh-helper tags exactly -- other tools (like
+//! existing cleanup scripts) may depend on them.
 pub const SSH_OWNER: &str = "SSHOwner";
 pub const SSH_CREATOR: &str = "SSHCreator";
 pub const SSH_TIMESTAMP: &str = "SSHTimestamp";

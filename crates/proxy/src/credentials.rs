@@ -1,3 +1,10 @@
+//! Cross-account credential resolution.
+//!
+//! When the target SageMaker domain lives in a different AWS account than the
+//! caller's current credentials, we assume a cross-account IAM role
+//! (`baseline-ssm-access`) via STS. This is skipped when already in the
+//! target account or when `MLCTL_DISABLE_ASSUME_ROLE` is set.
+
 use anyhow::{Context, Result};
 use aws_sdk_sts as sts;
 use baseline_ssh_shared::aws::ssm_access_role_arn;

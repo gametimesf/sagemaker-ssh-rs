@@ -1,9 +1,16 @@
+//! Configuration loading for baseline-ssh.
+//!
+//! Reads `~/.config/baseline-ssh/config.toml` if present, otherwise falls back
+//! to compiled-in defaults for known SageMaker domains. This allows zero-config
+//! usage while supporting customization.
+
 use serde::Deserialize;
 use std::collections::HashMap;
 use std::path::PathBuf;
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct Config {
+    /// Named SageMaker domains (e.g. "staging", "production"), keyed by label.
     #[serde(default)]
     pub domains: HashMap<String, DomainConfig>,
     #[serde(default)]
@@ -12,9 +19,13 @@ pub struct Config {
     pub proxy: ProxyConfig,
 }
 
+/// A SageMaker domain's identity, used for cross-account credential resolution.
 #[derive(Debug, Clone, Deserialize)]
 pub struct DomainConfig {
+    /// SageMaker domain ID (e.g. "d-abc123"), appears in FQDNs and SSM ARN tags.
     pub domain_id: String,
+    /// AWS account ID that owns this domain. Used to decide whether to assume
+    /// a cross-account role or use current credentials directly.
     pub account_id: String,
     #[serde(default = "default_region")]
     pub region: String,
@@ -24,12 +35,16 @@ pub struct DomainConfig {
 pub struct SshConfig {
     #[serde(default = "default_key_path")]
     pub key_path: String,
+    /// How long to reuse an existing keypair before regenerating. Keys older
+    /// than this are considered stale. 0 means always regenerate.
     #[serde(default = "default_key_ttl")]
     pub key_ttl_minutes: u64,
 }
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct ProxyConfig {
+    /// How long `setup` and `resolve` wait for an instance to appear. The
+    /// instance may not be registered yet if the container just started.
     #[serde(default = "default_resolve_timeout")]
     pub resolve_timeout_seconds: u64,
     #[serde(default = "default_retry_interval")]
