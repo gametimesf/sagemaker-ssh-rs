@@ -3,12 +3,7 @@
     ".": {
       "release-type": "rust",
       "bump-minor-pre-major": true,
-      "bump-patch-for-minor-pre-major": true,
-      "extra-files": [
-        "crates/shared/Cargo.toml",
-        "crates/proxy/Cargo.toml",
-        "crates/daemon/Cargo.toml"
-      ]
+      "bump-patch-for-minor-pre-major": true
     }
   }
 }
