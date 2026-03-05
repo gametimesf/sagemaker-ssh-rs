@@ -1,0 +1,15 @@
+extends:
+  - config:recommended
+
+labels:
+  - dependencies
+
+packageRules:
+  - matchManagers:
+      - cargo
+    groupName: rust dependencies
+    groupSlug: rust-deps
+  - matchManagers:
+      - github-actions
+    groupName: github actions
+    groupSlug: gh-actions
