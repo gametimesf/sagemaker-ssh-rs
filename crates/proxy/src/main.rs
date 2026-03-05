@@ -1,16 +1,19 @@
 //! baseline-ssh-proxy: local-side SSH proxy for SageMaker via SSM.
 //!
-//! Two-phase design separates expensive setup (key transfer, instance resolution)
-//! from the fast tunnel path (pure exec into `aws ssm start-session`). This is
-//! critical because SSH's ProxyCommand runs on every connection, and VS Code /
-//! Cursor open 5+ parallel channels. If each did full setup, they'd race on the
-//! keypair and timeout.
+//! The `connect` subcommand is the primary entry point for SSH ProxyCommand.
+//! It combines setup (key transfer, instance resolution) with tunnel (exec into
+//! `aws ssm start-session`) and caches the instance ID locally so that VS Code's
+//! 5+ parallel SSH channels don't each repeat the expensive setup API calls.
+//!
+//! The `setup` and `tunnel` subcommands remain available for manual use or
+//! debugging, but `connect` is what should go in `~/.ssh/config`.
 
 mod credentials;
 mod errors;
 mod instance;
 mod keys;
 
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use anyhow::Result;
@@ -31,11 +34,19 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Commands {
+    /// SSH ProxyCommand: setup + tunnel with local caching (recommended)
+    Connect {
+        /// FQDN like default.space.d-xxx.studio.sagemaker
+        fqdn: String,
+        /// SSH key TTL in minutes (0 = use config default)
+        #[arg(long, default_value_t = 0)]
+        key_ttl_minutes: u64,
+    },
     /// Run key setup and print instance ID (run once before SSH)
     Setup {
         /// FQDN like default.space.d-xxx.studio.sagemaker
         fqdn: String,
-        /// SSH key TTL in minutes (0 = always regenerate)
+        /// SSH key TTL in minutes (0 = use config default)
         #[arg(long, default_value_t = 0)]
         key_ttl_minutes: u64,
     },
@@ -114,6 +125,10 @@ async fn run(cli: Cli) -> Result<()> {
     let config = Config::load();
 
     match cli.command {
+        Commands::Connect {
+            fqdn: fqdn_str,
+            key_ttl_minutes,
+        } => cmd_connect(&config, &fqdn_str, key_ttl_minutes).await,
         Commands::Setup {
             fqdn: fqdn_str,
             key_ttl_minutes,
@@ -139,11 +154,18 @@ async fn run(cli: Cli) -> Result<()> {
     }
 }
 
-async fn cmd_setup(config: &Config, fqdn_str: &str, key_ttl_override: u64) -> Result<()> {
-    // Check session-manager-plugin is available (needed for tunnel later)
-    check_session_manager_plugin()?;
+// ---------------------------------------------------------------------------
+// connect: setup with caching + tunnel (the VS Code-friendly ProxyCommand)
+// ---------------------------------------------------------------------------
 
-    let parsed = fqdn::parse(fqdn_str)?;
+/// One-shot ProxyCommand: check cache → setup if needed → exec tunnel.
+///
+/// Caches the instance ID per FQDN so that parallel SSH channels (VS Code
+/// opens 5+) don't each repeat the full setup (resolve + key transfer).
+/// The cache is valid for the key TTL — if the key is still fresh, the
+/// instance mapping is almost certainly still valid too.
+async fn cmd_connect(config: &Config, fqdn_str: &str, key_ttl_override: u64) -> Result<()> {
+    check_session_manager_plugin()?;
 
     let ttl = if key_ttl_override > 0 {
         key_ttl_override
@@ -151,9 +173,104 @@ async fn cmd_setup(config: &Config, fqdn_str: &str, key_ttl_override: u64) -> Re
         config.ssh.key_ttl_minutes
     };
 
+    // Check cache — if we recently ran setup for this FQDN, skip straight to tunnel.
+    let cache_file = connect_cache_path(fqdn_str);
+    if let Some(instance_id) = read_fresh_cache(&cache_file, &config.expanded_key_path(), ttl) {
+        tracing::debug!("cache hit for {fqdn_str}: {instance_id}");
+        return cmd_tunnel(&instance_id, None);
+    }
+
+    // Cache miss — run full setup.
+    let instance_id = do_setup(config, fqdn_str, ttl).await?;
+
+    // Write cache for subsequent parallel channels.
+    write_cache(&cache_file, &instance_id);
+
+    // Exec into tunnel (replaces this process).
+    cmd_tunnel(&instance_id, None)
+}
+
+/// Returns the cache file path for a given FQDN.
+/// Cache lives at `~/.cache/baseline-ssh/<fqdn>`.
+fn connect_cache_path(fqdn_str: &str) -> PathBuf {
+    let base = std::env::var("HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| PathBuf::from("/tmp"))
+        .join(".cache/baseline-ssh");
+    base.join(fqdn_str)
+}
+
+/// Read cached instance ID if the cache is fresh.
+///
+/// The cache is considered fresh when:
+/// 1. The cache file exists and contains a non-empty instance ID
+/// 2. The cache file is newer than the SSH key (key wasn't regenerated since last setup)
+/// 3. The cache file is younger than the key TTL
+fn read_fresh_cache(cache_file: &Path, key_path: &Path, ttl_minutes: u64) -> Option<String> {
+    let cache_meta = std::fs::metadata(cache_file).ok()?;
+    let cache_mtime = cache_meta.modified().ok()?;
+
+    // Check age against key TTL
+    let age = std::time::SystemTime::now()
+        .duration_since(cache_mtime)
+        .unwrap_or(Duration::MAX);
+    if age > Duration::from_secs(ttl_minutes * 60) {
+        return None;
+    }
+
+    // Check that the key hasn't been regenerated since we cached
+    if let Ok(key_meta) = std::fs::metadata(key_path)
+        && let Ok(key_mtime) = key_meta.modified()
+        && key_mtime > cache_mtime
+    {
+        return None;
+    }
+
+    let content = std::fs::read_to_string(cache_file).ok()?;
+    let instance_id = content.trim().to_string();
+    if instance_id.is_empty() {
+        return None;
+    }
+
+    Some(instance_id)
+}
+
+/// Write instance ID to cache file. Best-effort — failure here is not fatal.
+fn write_cache(cache_file: &Path, instance_id: &str) {
+    if let Some(parent) = cache_file.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    if let Err(e) = std::fs::write(cache_file, instance_id) {
+        tracing::debug!("failed to write connect cache: {e}");
+    }
+}
+
+// ---------------------------------------------------------------------------
+// setup: key generation, instance resolution, key transfer
+// ---------------------------------------------------------------------------
+
+async fn cmd_setup(config: &Config, fqdn_str: &str, key_ttl_override: u64) -> Result<()> {
+    check_session_manager_plugin()?;
+
+    let ttl = if key_ttl_override > 0 {
+        key_ttl_override
+    } else {
+        config.ssh.key_ttl_minutes
+    };
+
+    let instance_id = do_setup(config, fqdn_str, ttl).await?;
+    println!("{instance_id}");
+    Ok(())
+}
+
+/// Core setup logic shared by `cmd_setup` and `cmd_connect`.
+/// Returns the resolved instance ID.
+async fn do_setup(config: &Config, fqdn_str: &str, ttl_minutes: u64) -> Result<String> {
+    let parsed = fqdn::parse(fqdn_str)?;
+
     // Generate/reuse keypair
     let key_path = config.expanded_key_path();
-    let pubkey = keys::ensure_keypair(&key_path, ttl)?;
+    let pubkey = keys::ensure_keypair(&key_path, ttl_minutes)?;
 
     // Resolve credentials
     let sdk_config = resolve_sdk_config(config, &parsed).await?;
@@ -178,7 +295,8 @@ async fn cmd_setup(config: &Config, fqdn_str: &str, key_ttl_override: u64) -> Re
     }
 
     // Transfer key
-    let region = baseline_ssh_shared::aws::detect_region().unwrap_or_else(|| "us-west-2".to_string());
+    let region =
+        baseline_ssh_shared::aws::detect_region().unwrap_or_else(|| "us-west-2".to_string());
     keys::transfer_key(
         &ssm_client,
         &inst.instance_id,
@@ -190,9 +308,7 @@ async fn cmd_setup(config: &Config, fqdn_str: &str, key_ttl_override: u64) -> Re
     )
     .await?;
 
-    // Print instance ID for caller
-    println!("{}", inst.instance_id);
-    Ok(())
+    Ok(inst.instance_id)
 }
 
 fn check_session_manager_plugin() -> Result<()> {
@@ -212,6 +328,10 @@ fn which(binary: &str) -> Option<std::path::PathBuf> {
             path.is_file().then_some(path)
         })
 }
+
+// ---------------------------------------------------------------------------
+// tunnel
+// ---------------------------------------------------------------------------
 
 /// SSH ProxyCommand handler. Replaces this process with `aws ssm start-session`.
 /// This is intentionally minimal -- no API calls, no key management, just exec.
@@ -240,6 +360,10 @@ fn cmd_tunnel(instance_id: &str, region: Option<&str>) -> Result<()> {
     // exec() only returns on error
     Err(anyhow::anyhow!("exec aws ssm start-session failed: {err}"))
 }
+
+// ---------------------------------------------------------------------------
+// resolve, list, cleanup
+// ---------------------------------------------------------------------------
 
 async fn cmd_resolve(config: &Config, fqdn_str: &str, timeout: u64) -> Result<()> {
     let parsed = fqdn::parse(fqdn_str)?;
@@ -274,7 +398,9 @@ async fn cmd_list(
     let ssm_client = ssm::Client::new(&sdk_config);
     let instances = instance::list_all_instances(&ssm_client).await?;
 
-    let type_rt = type_filter.map(|t| t.parse::<fqdn::ResourceType>()).transpose()?;
+    let type_rt = type_filter
+        .map(|t| t.parse::<fqdn::ResourceType>())
+        .transpose()?;
 
     let mut filtered: Vec<&SsmInstance> = instances
         .iter()
@@ -284,9 +410,7 @@ async fn cmd_list(
                 .as_ref()
                 .is_none_or(|rt| i.resource_arn().contains(rt.arn_marker()))
         })
-        .filter(|i| {
-            owner_filter.is_none_or(|pat| i.owner().contains(pat))
-        })
+        .filter(|i| owner_filter.is_none_or(|pat| i.owner().contains(pat)))
         .collect();
 
     filtered.sort_by_key(|i| std::cmp::Reverse(i.timestamp()));
@@ -338,7 +462,12 @@ async fn cmd_cleanup(
     println!("Found {} stale instance(s) to deregister:", expired.len());
     for inst in &expired {
         let age = format_age(inst.timestamp());
-        println!("  {} {} (age: {})", inst.instance_id, inst.resource_name(), age);
+        println!(
+            "  {} {} (age: {})",
+            inst.instance_id,
+            inst.resource_name(),
+            age
+        );
     }
 
     if !yes {
@@ -374,6 +503,10 @@ async fn cmd_cleanup(
     Ok(())
 }
 
+// ---------------------------------------------------------------------------
+// shared helpers
+// ---------------------------------------------------------------------------
+
 /// Resolve AWS SDK config, assuming a cross-account role if the FQDN contains
 /// a domain_id that maps to a known domain in a different account.
 async fn resolve_sdk_config(
@@ -381,14 +514,16 @@ async fn resolve_sdk_config(
     parsed: &fqdn::ParsedFqdn,
 ) -> Result<aws_config::SdkConfig> {
     if let Some(domain_id) = &parsed.domain_id
-        && let Some(domain) = config.domain_by_id(domain_id) {
-            return credentials::resolve_credentials(domain)
-                .await
-                .map_err(Into::into);
-        }
+        && let Some(domain) = config.domain_by_id(domain_id)
+    {
+        return credentials::resolve_credentials(domain)
+            .await
+            .map_err(Into::into);
+    }
 
     // Fallback: use default region
-    let region = baseline_ssh_shared::aws::detect_region().unwrap_or_else(|| "us-west-2".to_string());
+    let region =
+        baseline_ssh_shared::aws::detect_region().unwrap_or_else(|| "us-west-2".to_string());
     Ok(credentials::default_config(&region).await)
 }
 
@@ -460,5 +595,78 @@ fn truncate(s: &str, max: usize) -> String {
         s.to_string()
     } else {
         format!("{}...", &s[..max - 3])
+    }
+}
+
+#[cfg(test)]
+mod connect_cache_tests {
+    use super::*;
+
+    #[test]
+    fn fresh_cache_is_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = dir.path().join("test-fqdn");
+        let key = dir.path().join("test-key");
+
+        // Create key first, then cache (cache is newer)
+        std::fs::write(&key, "fake-key").unwrap();
+        std::thread::sleep(Duration::from_millis(50));
+        std::fs::write(&cache, "mi-0123456789abcdef0").unwrap();
+
+        let result = read_fresh_cache(&cache, &key, 60);
+        assert_eq!(result.as_deref(), Some("mi-0123456789abcdef0"));
+    }
+
+    #[test]
+    fn stale_cache_returns_none() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = dir.path().join("test-fqdn");
+        let key = dir.path().join("test-key");
+
+        std::fs::write(&key, "fake-key").unwrap();
+        std::fs::write(&cache, "mi-0123456789abcdef0").unwrap();
+
+        // TTL of 0 minutes = always stale
+        let result = read_fresh_cache(&cache, &key, 0);
+        assert!(result.is_none());
+    }
+
+    #[test]
+    fn cache_invalidated_when_key_regenerated() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = dir.path().join("test-fqdn");
+        let key = dir.path().join("test-key");
+
+        // Write cache first
+        std::fs::write(&cache, "mi-0123456789abcdef0").unwrap();
+        std::thread::sleep(Duration::from_millis(50));
+        // Key is newer than cache = key was regenerated
+        std::fs::write(&key, "new-key").unwrap();
+
+        let result = read_fresh_cache(&cache, &key, 60);
+        assert!(result.is_none());
+    }
+
+    #[test]
+    fn missing_cache_returns_none() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = dir.path().join("nonexistent");
+        let key = dir.path().join("test-key");
+
+        let result = read_fresh_cache(&cache, &key, 60);
+        assert!(result.is_none());
+    }
+
+    #[test]
+    fn empty_cache_returns_none() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = dir.path().join("test-fqdn");
+        let key = dir.path().join("test-key");
+
+        std::fs::write(&key, "fake-key").unwrap();
+        std::fs::write(&cache, "").unwrap();
+
+        let result = read_fresh_cache(&cache, &key, 60);
+        assert!(result.is_none());
     }
 }

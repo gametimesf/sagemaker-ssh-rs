@@ -110,7 +110,7 @@ Host *.sagemaker
     User root
     IdentityFile ~/.ssh/sagemaker-ssh-gw
     IdentitiesOnly yes
-    ProxyCommand bash -c 'baseline-ssh-proxy tunnel $(baseline-ssh-proxy resolve %h)'
+    ProxyCommand baseline-ssh-proxy connect %h
     StrictHostKeyChecking no
     UserKnownHostsFile /dev/null
     ConnectTimeout 120
@@ -118,15 +118,15 @@ Host *.sagemaker
     ServerAliveCountMax 8
 ```
 
-Then SSH directly:
+Then connect directly — no manual setup step needed:
 
 ```sh
-# First, run setup once to transfer your key
-baseline-ssh-proxy setup default.my-space.d-abc123.studio.sagemaker
-
-# Then SSH as usual
 ssh default.my-space.d-abc123.studio.sagemaker
 ```
+
+The `connect` command handles everything: key generation, instance resolution, key
+transfer, and SSM tunnel. It caches the instance ID locally so VS Code / Cursor's
+parallel SSH channels don't repeat the expensive setup API calls.
 
 ### Dockerfile Integration
 
