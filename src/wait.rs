@@ -12,8 +12,11 @@ use anyhow::{Context, Result};
 /// Touched by `wait stop` to unblock a `wait for` loop.
 const SIGNAL_FILE: &str = "/tmp/baseline-ssh-wait-stopped";
 
-/// Block for up to `seconds`, polling for a stop signal file.
-pub async fn wait_for(seconds: u64) -> Result<()> {
+/// Block the process for up to `seconds`, polling for a stop signal file.
+///
+/// Used by training/processing job entrypoints to keep the container alive
+/// until a user connects via SSH and calls `baseline-ssh wait stop`.
+pub async fn block_until_signal(seconds: u64) -> Result<()> {
     tracing::info!(timeout_seconds = seconds, "waiting for SSH connection");
 
     // Remove stale signal file from previous run
@@ -72,8 +75,8 @@ pub async fn wait_for(seconds: u64) -> Result<()> {
     }
 }
 
-/// Signal a running `wait for` loop to stop.
-pub fn stop() -> Result<()> {
+/// Signal a running `block_until_signal` loop to exit by creating the signal file.
+pub fn send_stop_signal() -> Result<()> {
     std::fs::write(SIGNAL_FILE, "").context("failed to write wait signal")?;
     tracing::info!("stop signal sent");
     Ok(())

@@ -8,8 +8,8 @@ use anyhow::{Context, Result};
 
 use crate::{aws, env, metadata, owner, tags};
 
-/// Run the full daemon startup sequence. Blocks until signal or agent exit.
-pub async fn run() -> Result<()> {
+/// Launch the full daemon: sshd, SSM activation, agent. Blocks until signal or agent exit.
+pub async fn start() -> Result<()> {
     tracing::info!("starting baseline-ssh daemon");
 
     // Kill any existing SSM agent from a previous run (makes start reentrant)
@@ -108,7 +108,7 @@ async fn create_activation(
     tracing::info!(role = %role_suffix, "using IAM role for SSM activation");
 
     // Build tags
-    let ssm_tags = build_tags(owner, &creator, &timestamp, &meta.resource_name, &meta.resource_arn)?;
+    let ssm_tags = build_ssm_tags(owner, &creator, &timestamp, &meta.resource_name, &meta.resource_arn)?;
 
     // Create activation
     tracing::debug!(tag_count = ssm_tags.len(), "calling ssm:CreateActivation");
@@ -135,7 +135,8 @@ async fn create_activation(
     Ok(Activation { id, code })
 }
 
-fn build_tags(
+/// Build the 5 SSM tags for instance discovery and ownership tracking.
+fn build_ssm_tags(
     owner: &str,
     creator: &str,
     timestamp: &str,
@@ -238,8 +239,8 @@ pub fn stop() -> Result<()> {
     Ok(())
 }
 
-/// Check health of managed processes. Returns error if degraded.
-pub fn status() -> Result<()> {
+/// Check health of sshd and SSM agent. Returns error if either is not running.
+pub fn health_check() -> Result<()> {
     let sshd_running = std::process::Command::new("pgrep")
         .arg("sshd")
         .stdout(std::process::Stdio::null())

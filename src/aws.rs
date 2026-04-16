@@ -4,6 +4,7 @@
 
 use thiserror::Error;
 
+/// Errors from IAM role ARN parsing.
 #[derive(Debug, Error)]
 pub enum ArnError {
     #[error("invalid ARN format: {0}")]

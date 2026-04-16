@@ -1,13 +1,21 @@
-//! baseline-ssh daemon: container-side SSH + SSM agent lifecycle manager.
+//! baseline-ssh: SSH daemon for AWS SageMaker containers.
 //!
-//! Runs inside SageMaker containers (Studio, Notebook, Training, Processing,
-//! Transform). Subcommands:
+//! Provides SSH access to SageMaker Studio, Notebook, Training, Processing,
+//! and Transform containers via AWS Systems Manager (SSM) Session Manager.
+//! Replaces the Python/bash `sagemaker-ssh-helper` with a single static binary.
+//!
+//! # Subcommands
 //!
 //! - `configure` — patch sshd_config, write SSM agent config, create sudoers
 //! - `set-owner` — record the IAM user who owns this instance
 //! - `start` — launch sshd, create SSM activation, register + run agent
 //! - `stop` / `status` — process management
 //! - `wait` — block entrypoint for training/processing SSH access
+//!
+//! # Logging
+//!
+//! Set `RUST_LOG=baseline_ssh=debug` for verbose diagnostic output.
+//! All log lines use structured tracing fields for CloudWatch Logs Insights queries.
 
 mod aws;
 mod configure;
@@ -21,6 +29,7 @@ mod wait;
 use anyhow::Result;
 use clap::{Parser, Subcommand};
 
+/// CLI entrypoint. Parsed by clap from command-line arguments.
 #[derive(Parser)]
 #[command(name = "baseline-ssh", about = "SSH daemon for SageMaker containers")]
 struct Cli {
@@ -28,6 +37,7 @@ struct Cli {
     command: Commands,
 }
 
+/// Top-level subcommands matching the daemon lifecycle phases.
 #[derive(Subcommand)]
 enum Commands {
     /// Configure sshd, SSM agent, and sudoers (no network, no apt)
@@ -50,6 +60,7 @@ enum Commands {
     },
 }
 
+/// Sub-actions for the `wait` command.
 #[derive(Subcommand)]
 enum WaitAction {
     /// Block for N seconds waiting for connection
@@ -68,7 +79,11 @@ fn main() {
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::from_default_env()
-                .add_directive("baseline_ssh=info".parse().unwrap()),
+                .add_directive(
+                    "baseline_ssh=info"
+                        .parse()
+                        .expect("BUG: invalid tracing directive"),
+                ),
         )
         .with_target(false)
         .init();
@@ -86,16 +101,17 @@ fn main() {
     }
 }
 
+/// Route each CLI subcommand to its implementation module.
 async fn dispatch(cli: Cli) -> Result<()> {
     match cli.command {
-        Commands::Configure => configure::run(),
+        Commands::Configure => configure::apply(),
         Commands::SetOwner { user_id } => owner::set(owner::OWNER_FILE, &user_id),
-        Commands::Start => start::run().await,
+        Commands::Start => start::start().await,
         Commands::Stop => start::stop(),
-        Commands::Status => start::status(),
+        Commands::Status => start::health_check(),
         Commands::Wait { action } => match action {
-            WaitAction::For { seconds } => wait::wait_for(seconds).await,
-            WaitAction::Stop => wait::stop(),
+            WaitAction::For { seconds } => wait::block_until_signal(seconds).await,
+            WaitAction::Stop => wait::send_stop_signal(),
         },
     }
 }
