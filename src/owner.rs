@@ -32,7 +32,7 @@ pub fn set(path: &str, user_id: &str) -> Result<()> {
             tracing::info!("owner already set to: {}", existing.trim());
             Ok(())
         }
-        Err(e) => Err(anyhow::anyhow!("failed to write owner file: {e}")),
+        Err(e) => Err(anyhow::anyhow!("failed to write owner file {path}: {e}")),
     }
 }
 

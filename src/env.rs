@@ -9,6 +9,8 @@
 use std::io::Write;
 use std::os::unix::fs::OpenOptionsExt;
 
+use anyhow::Context;
+
 /// Blocklist of env vars to exclude from /etc/environment.
 /// Must match the original sm-save-env exactly.
 const BLOCKLIST: &[&str] = &[
@@ -55,8 +57,10 @@ pub fn save_environment(path: &str) -> anyhow::Result<()> {
         .create(true)
         .truncate(true)
         .mode(0o600)
-        .open(path)?;
-    file.write_all(&output)?;
+        .open(path)
+        .context(format!("failed to open {path} for writing"))?;
+    file.write_all(&output)
+        .context(format!("failed to write environment to {path}"))?;
 
     tracing::info!("saved environment to {path} (mode 0600)");
     Ok(())

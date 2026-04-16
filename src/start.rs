@@ -6,7 +6,7 @@
 
 use anyhow::{Context, Result};
 
-use crate::{env, metadata, owner};
+use crate::{aws, env, metadata, owner, tags};
 
 /// Run the full daemon startup sequence. Blocks until signal or agent exit.
 pub async fn run() -> Result<()> {
@@ -19,23 +19,23 @@ pub async fn run() -> Result<()> {
 
     // 1. Read owner
     let owner = owner::read(owner::OWNER_FILE);
-    tracing::info!("owner: {owner}");
+    tracing::info!(owner = %owner, "resolved instance owner");
 
     // 2. Detect resource metadata
     let meta = metadata::detect();
     tracing::info!(
-        "resource: name={}, arn={}",
-        meta.resource_name,
-        meta.resource_arn
+        resource_name = %meta.resource_name,
+        resource_arn = %meta.resource_arn,
+        "detected SageMaker resource"
     );
 
     // 3. Detect region
-    let region = baseline_ssh_shared::aws::detect_region();
+    let region = aws::detect_region();
     if region.is_none() {
         tracing::warn!("AWS region not found in environment, falling back to us-west-2");
     }
     let region = region.unwrap_or_else(|| "us-west-2".to_string());
-    tracing::info!("region: {region}");
+    tracing::info!(region = %region, "using AWS region");
 
     // 4. Save environment
     env::save_environment("/etc/environment")?;
@@ -44,14 +44,17 @@ pub async fn run() -> Result<()> {
     start_sshd()?;
 
     // 6-8. Create SSM activation + register agent
-    let (ssm_client, activation_id, activation_code) =
-        create_activation(&region, &owner, &meta).await?;
-    let _ = ssm_client; // retained for potential future deregistration
-
-    register_agent(&activation_code, &activation_id, &region)?;
+    let activation = create_activation(&region, &owner, &meta).await?;
+    register_agent(&activation.code, &activation.id, &region)?;
 
     // 9. Run SSM agent in foreground with signal handling
     run_agent_foreground().await
+}
+
+/// Result of SSM activation creation.
+struct Activation {
+    id: String,
+    code: String,
 }
 
 fn start_sshd() -> Result<()> {
@@ -71,7 +74,7 @@ async fn create_activation(
     region: &str,
     owner: &str,
     meta: &metadata::ResourceMetadata,
-) -> Result<(aws_sdk_ssm::Client, String, String)> {
+) -> Result<Activation> {
     let sdk_config = aws_config::defaults(aws_config::BehaviorVersion::latest())
         .region(aws_config::Region::new(region.to_string()))
         .load()
@@ -89,7 +92,7 @@ async fn create_activation(
         .await
         .context("failed to get caller identity")?;
     let creator = identity.user_id().unwrap_or("unknown").to_string();
-    tracing::debug!("creator identity: {creator}");
+    tracing::debug!(creator = %creator, "resolved creator identity");
 
     let timestamp = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -99,21 +102,21 @@ async fn create_activation(
 
     // Determine IAM role suffix for SSM activation
     tracing::debug!("resolving IAM role suffix for SSM activation");
-    let role_suffix = metadata::resolve_role_suffix(Some(&ssm_client))
+    let role_suffix = metadata::resolve_role_suffix()
         .await
         .context("failed to determine IAM role for SSM activation")?;
-    tracing::info!("using IAM role: {role_suffix}");
+    tracing::info!(role = %role_suffix, "using IAM role for SSM activation");
 
     // Build tags
-    let tags = build_tags(owner, &creator, &timestamp, &meta.resource_name, &meta.resource_arn)?;
+    let ssm_tags = build_tags(owner, &creator, &timestamp, &meta.resource_name, &meta.resource_arn)?;
 
     // Create activation
-    tracing::debug!("calling ssm:CreateActivation with {} tags", tags.len());
+    tracing::debug!(tag_count = ssm_tags.len(), "calling ssm:CreateActivation");
     let mut req = ssm_client
         .create_activation()
         .iam_role(&role_suffix)
         .registration_limit(1);
-    for tag in tags {
+    for tag in ssm_tags {
         req = req.tags(tag);
     }
 
@@ -128,8 +131,8 @@ async fn create_activation(
         .ok_or_else(|| anyhow::anyhow!("CreateActivation returned no code"))?
         .to_string();
 
-    tracing::info!("SSM activation created: {id}");
-    Ok((ssm_client, id, code))
+    tracing::info!(activation_id = %id, "SSM activation created");
+    Ok(Activation { id, code })
 }
 
 fn build_tags(
@@ -139,8 +142,6 @@ fn build_tags(
     resource_name: &str,
     resource_arn: &str,
 ) -> Result<Vec<aws_sdk_ssm::types::Tag>> {
-    use baseline_ssh_shared::tags;
-
     let pairs = [
         (tags::SSH_OWNER, owner),
         (tags::SSH_CREATOR, creator),
@@ -156,13 +157,13 @@ fn build_tags(
                 .key(key)
                 .value(value)
                 .build()
-                .context(format!("failed to build tag {key}"))
+                .context(format!("failed to build SSM tag {key}"))
         })
         .collect()
 }
 
 fn register_agent(code: &str, id: &str, region: &str) -> Result<()> {
-    tracing::debug!("registering SSM agent with activation {id}");
+    tracing::debug!(activation_id = %id, "registering SSM agent");
     let status = std::process::Command::new("amazon-ssm-agent")
         .args(["-register", "-code", code, "-id", id, "-region", region, "-y"])
         .status()
@@ -187,7 +188,8 @@ async fn run_agent_foreground() -> Result<()> {
     // Store PID before move — the child handle goes into spawn_blocking
     // and we can't access it from the signal handler.
     let child_pid = child.id();
-    tracing::info!("SSM agent PID: {child_pid}");
+    let child_pid_i32 = i32::try_from(child_pid).context("SSM agent PID exceeds i32::MAX")?;
+    tracing::info!(pid = child_pid, "SSM agent started");
 
     let mut sigterm = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
     let mut sigint = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())?;
@@ -195,7 +197,7 @@ async fn run_agent_foreground() -> Result<()> {
     tokio::select! {
         status = tokio::task::spawn_blocking(move || child.wait()) => {
             let status = status??;
-            tracing::error!("SSM agent exited unexpectedly: {status}");
+            tracing::error!(exit_status = %status, "SSM agent exited unexpectedly");
             stop_sshd();
             anyhow::bail!("SSM agent exited unexpectedly: {status}");
         }
@@ -207,9 +209,11 @@ async fn run_agent_foreground() -> Result<()> {
         }
     }
 
-    // Targeted cleanup by PID, not pattern match
-    tracing::debug!("sending SIGTERM to SSM agent PID {child_pid}");
-    unsafe { libc::kill(child_pid as i32, libc::SIGTERM); }
+    // Targeted cleanup by PID, not pattern match.
+    // SAFETY: We spawned this PID and are sending a standard signal.
+    // Process may have already exited; ESRCH is expected and harmless.
+    tracing::debug!(pid = child_pid, "sending SIGTERM to SSM agent");
+    unsafe { libc::kill(child_pid_i32, libc::SIGTERM); }
     stop_sshd();
 
     tracing::info!("shutdown complete");
@@ -234,16 +238,18 @@ pub fn stop() -> Result<()> {
     Ok(())
 }
 
-/// Check health of managed processes.
+/// Check health of managed processes. Returns error if degraded.
 pub fn status() -> Result<()> {
     let sshd_running = std::process::Command::new("pgrep")
         .arg("sshd")
+        .stdout(std::process::Stdio::null())
         .status()
         .map(|s| s.success())
         .unwrap_or(false);
 
     let ssm_running = std::process::Command::new("pgrep")
         .args(["-f", "amazon-ssm-agent"])
+        .stdout(std::process::Stdio::null())
         .status()
         .map(|s| s.success())
         .unwrap_or(false);
@@ -262,6 +268,10 @@ pub fn status() -> Result<()> {
     if sshd_running && ssm_running {
         Ok(())
     } else {
-        std::process::exit(1);
+        anyhow::bail!(
+            "degraded: sshd={}, ssm-agent={}",
+            if sshd_running { "running" } else { "stopped" },
+            if ssm_running { "running" } else { "stopped" },
+        );
     }
 }

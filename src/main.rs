@@ -9,11 +9,13 @@
 //! - `stop` / `status` — process management
 //! - `wait` — block entrypoint for training/processing SSH access
 
+mod aws;
 mod configure;
 mod env;
 mod metadata;
 mod owner;
 mod start;
+mod tags;
 mod wait;
 
 use anyhow::Result;

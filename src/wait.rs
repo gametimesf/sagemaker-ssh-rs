@@ -14,10 +14,14 @@ const SIGNAL_FILE: &str = "/tmp/baseline-ssh-wait-stopped";
 
 /// Block for up to `seconds`, polling for a stop signal file.
 pub async fn wait_for(seconds: u64) -> Result<()> {
-    tracing::info!("waiting up to {seconds}s for connection");
+    tracing::info!(timeout_seconds = seconds, "waiting for SSH connection");
 
     // Remove stale signal file from previous run
-    let _ = std::fs::remove_file(SIGNAL_FILE);
+    match std::fs::remove_file(SIGNAL_FILE) {
+        Ok(()) => tracing::debug!("removed stale signal file"),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => tracing::warn!(error = %e, "failed to remove stale signal file"),
+    }
 
     let mut sigterm = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
     let mut sigint = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())?;
@@ -35,30 +39,34 @@ pub async fn wait_for(seconds: u64) -> Result<()> {
 
                 let elapsed = start.elapsed().as_secs();
                 if elapsed >= seconds {
-                    tracing::info!("wait timeout reached ({seconds}s)");
+                    tracing::info!(elapsed, "wait timeout reached");
                     return Ok(());
                 }
 
                 tick += 1;
                 if tick.is_multiple_of(10) {
+                    // pgrep is sub-millisecond; blocking the reactor briefly is acceptable
                     let ssm_running = std::process::Command::new("pgrep")
                         .args(["-f", "amazon-ssm-agent"])
+                        .stdout(std::process::Stdio::null())
                         .status()
                         .map(|s| s.success())
                         .unwrap_or(false);
                     tracing::info!(
-                        "waiting... ({elapsed}s/{seconds}s, ssm-agent: {})",
-                        if ssm_running { "running" } else { "stopped" }
+                        elapsed,
+                        timeout = seconds,
+                        ssm_agent = if ssm_running { "running" } else { "stopped" },
+                        "waiting for connection"
                     );
                 }
             }
             _ = sigterm.recv() => {
                 tracing::info!("received SIGTERM during wait");
-                std::process::exit(2);
+                anyhow::bail!("interrupted by SIGTERM");
             }
             _ = sigint.recv() => {
                 tracing::info!("received SIGINT during wait");
-                std::process::exit(2);
+                anyhow::bail!("interrupted by SIGINT");
             }
         }
     }
