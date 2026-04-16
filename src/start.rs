@@ -1,21 +1,47 @@
 //! Daemon startup: sshd + SSM activation + agent lifecycle.
 //!
-//! This is the main runtime command. It launches sshd, creates an SSM
-//! hybrid activation, registers the agent, and runs it in the foreground
-//! until SIGTERM/SIGINT.
+//! This module handles the full `start` sequence and its error-path cleanup.
+//! The key invariant: if any step fails after a previous step succeeded, we
+//! clean up what was started. Specifically:
+//!
+//! - If SSM activation succeeds but registration fails → sshd is stopped
+//! - If agent spawn fails → sshd is stopped
+//! - On SIGTERM/SIGINT → agent is killed by PID, sshd is stopped
+//! - On unexpected agent exit → sshd is stopped
+//!
+//! Signal handlers are registered early (before sshd start) so SIGTERM during
+//! the activation/registration phase triggers a clean shutdown instead of the
+//! default handler leaving orphaned processes.
+
+use std::path::Path;
 
 use anyhow::{Context, Result};
 
 use crate::{aws, env, metadata, owner, tags};
 
+/// PID file to prevent concurrent `start` invocations.
+const PID_FILE: &str = "/var/run/baseline-ssh.pid";
+
 /// Launch the full daemon: sshd, SSM activation, agent. Blocks until signal or agent exit.
+///
+/// This function is reentrant — if a previous daemon is running, it kills the
+/// old agent and removes the stale PID file before proceeding.
 pub async fn start() -> Result<()> {
     tracing::info!("starting baseline-ssh daemon");
 
-    // Kill any existing SSM agent from a previous run (makes start reentrant)
+    // Prevent concurrent start invocations. If a previous daemon is running,
+    // kill it and take over. If the PID file is stale (process gone), clean up.
+    acquire_pid_lock()?;
+
+    // Kill any existing SSM agent from a previous run
     let _ = std::process::Command::new("pkill")
         .args(["-x", "amazon-ssm-agent"])
         .status();
+
+    // Register signal handlers early so SIGTERM during activation/registration
+    // is caught instead of using the default handler (which would leave sshd orphaned).
+    let mut sigterm = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+    let mut sigint = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())?;
 
     // 1. Read owner
     let owner = owner::read(owner::OWNER_FILE);
@@ -40,15 +66,72 @@ pub async fn start() -> Result<()> {
     // 4. Save environment
     env::save_environment("/etc/environment")?;
 
-    // 5. Start sshd
+    // 5. Start sshd — from this point, errors must stop sshd in cleanup
     start_sshd()?;
 
     // 6-8. Create SSM activation + register agent
-    let activation = create_activation(&region, &owner, &meta).await?;
-    register_agent(&activation.code, &activation.id, &region)?;
+    // If activation or registration fails, stop sshd before returning the error.
+    let activation = match create_activation(&region, &owner, &meta).await {
+        Ok(a) => a,
+        Err(e) => {
+            tracing::error!(error = %e, "SSM activation failed, stopping sshd");
+            stop_sshd();
+            release_pid_lock();
+            return Err(e);
+        }
+    };
 
-    // 9. Run SSM agent in foreground with signal handling
-    run_agent_foreground().await
+    if let Err(e) = register_agent(&activation.code, &activation.id, &region) {
+        tracing::error!(error = %e, "SSM agent registration failed, stopping sshd");
+        stop_sshd();
+        release_pid_lock();
+        return Err(e);
+    }
+
+    // 9. Run SSM agent in foreground
+    tracing::info!("starting SSM agent (foreground)");
+    let mut child = match std::process::Command::new("amazon-ssm-agent").spawn() {
+        Ok(c) => c,
+        Err(e) => {
+            tracing::error!(error = %e, "failed to spawn amazon-ssm-agent, stopping sshd");
+            stop_sshd();
+            release_pid_lock();
+            return Err(anyhow::anyhow!("failed to start amazon-ssm-agent: {e}"));
+        }
+    };
+
+    // Store PID before move — the child handle goes into spawn_blocking
+    // and we can't access it from the signal handler.
+    let child_pid = child.id();
+    let child_pid_i32 = i32::try_from(child_pid).context("SSM agent PID exceeds i32::MAX")?;
+    tracing::info!(pid = child_pid, "SSM agent started");
+
+    let exit_result = tokio::select! {
+        status = tokio::task::spawn_blocking(move || child.wait()) => {
+            let status = status??;
+            tracing::error!(exit_status = %status, "SSM agent exited unexpectedly");
+            Err(anyhow::anyhow!("SSM agent exited unexpectedly: {status}"))
+        }
+        _ = sigterm.recv() => {
+            tracing::info!("received SIGTERM, shutting down");
+            Ok(())
+        }
+        _ = sigint.recv() => {
+            tracing::info!("received SIGINT, shutting down");
+            Ok(())
+        }
+    };
+
+    // Cleanup: targeted SIGTERM to agent by PID, stop sshd, release lock.
+    // SAFETY: We spawned this PID and are sending a standard signal.
+    // Process may have already exited; ESRCH is expected and harmless.
+    tracing::debug!(pid = child_pid, "sending SIGTERM to SSM agent");
+    unsafe { libc::kill(child_pid_i32, libc::SIGTERM); }
+    stop_sshd();
+    release_pid_lock();
+
+    tracing::info!("shutdown complete");
+    exit_result
 }
 
 /// Result of SSM activation creation.
@@ -57,12 +140,46 @@ struct Activation {
     code: String,
 }
 
+/// Acquire the PID lock. If a previous daemon is still running, kill it.
+/// If the PID file is stale (process no longer exists), remove it and proceed.
+fn acquire_pid_lock() -> Result<()> {
+    if Path::new(PID_FILE).exists() {
+        if let Ok(contents) = std::fs::read_to_string(PID_FILE)
+            && let Ok(old_pid) = contents.trim().parse::<i32>() {
+                // Check if the process is still alive (signal 0 = existence check)
+                let alive = unsafe { libc::kill(old_pid, 0) } == 0;
+                if alive {
+                    tracing::warn!(old_pid, "killing previous baseline-ssh daemon");
+                    unsafe { libc::kill(old_pid, libc::SIGTERM); }
+                    // Brief wait for cleanup
+                    std::thread::sleep(std::time::Duration::from_millis(500));
+                } else {
+                    tracing::debug!(old_pid, "stale PID file, previous daemon already exited");
+                }
+            }
+        let _ = std::fs::remove_file(PID_FILE);
+    }
+
+    let pid = std::process::id();
+    std::fs::write(PID_FILE, pid.to_string())
+        .context(format!("failed to write PID file {PID_FILE}"))?;
+    tracing::debug!(pid, "acquired PID lock");
+    Ok(())
+}
+
+/// Remove the PID file on shutdown.
+fn release_pid_lock() {
+    let _ = std::fs::remove_file(PID_FILE);
+    tracing::debug!("released PID lock");
+}
+
+/// Start the OpenSSH server.
 fn start_sshd() -> Result<()> {
     tracing::debug!("starting sshd via 'service ssh start'");
     let status = std::process::Command::new("service")
         .args(["ssh", "start"])
         .status()
-        .context("failed to start sshd")?;
+        .context("failed to execute 'service ssh start' — is openssh-server installed?")?;
     if !status.success() {
         anyhow::bail!("sshd failed to start (exit: {:?})", status.code());
     }
@@ -70,6 +187,7 @@ fn start_sshd() -> Result<()> {
     Ok(())
 }
 
+/// Create an SSM hybrid activation with ownership and resource tags.
 async fn create_activation(
     region: &str,
     owner: &str,
@@ -90,7 +208,11 @@ async fn create_activation(
         .get_caller_identity()
         .send()
         .await
-        .context("failed to get caller identity")?;
+        .context(
+            "failed to get caller identity — are AWS credentials available? \
+             Check that AWS_CONTAINER_CREDENTIALS_FULL_URI is set and the \
+             container metadata endpoint is reachable."
+        )?;
     let creator = identity.user_id().unwrap_or("unknown").to_string();
     tracing::debug!(creator = %creator, "resolved creator identity");
 
@@ -120,15 +242,18 @@ async fn create_activation(
         req = req.tags(tag);
     }
 
-    let activation = req.send().await.context("SSM CreateActivation failed")?;
+    let activation = req.send().await.context(
+        "SSM CreateActivation failed — check that the execution role has \
+         ssm:CreateActivation and iam:PassRole permissions."
+    )?;
 
     let id = activation
         .activation_id()
-        .ok_or_else(|| anyhow::anyhow!("CreateActivation returned no ID"))?
+        .ok_or_else(|| anyhow::anyhow!("CreateActivation returned no activation ID"))?
         .to_string();
     let code = activation
         .activation_code()
-        .ok_or_else(|| anyhow::anyhow!("CreateActivation returned no code"))?
+        .ok_or_else(|| anyhow::anyhow!("CreateActivation returned no activation code"))?
         .to_string();
 
     tracing::info!(activation_id = %id, "SSM activation created");
@@ -163,16 +288,20 @@ fn build_ssm_tags(
         .collect()
 }
 
+/// Register the SSM agent with a previously created activation.
 fn register_agent(code: &str, id: &str, region: &str) -> Result<()> {
     tracing::debug!(activation_id = %id, "registering SSM agent");
     let status = std::process::Command::new("amazon-ssm-agent")
         .args(["-register", "-code", code, "-id", id, "-region", region, "-y"])
         .status()
-        .context("failed to run amazon-ssm-agent -register")?;
+        .context(
+            "failed to execute amazon-ssm-agent — is it installed at /usr/bin/amazon-ssm-agent?"
+        )?;
 
     if !status.success() {
         anyhow::bail!(
-            "SSM agent registration failed (exit: {:?})",
+            "SSM agent registration failed (exit: {:?}). \
+             The activation (id={id}) has been consumed and cannot be reused.",
             status.code()
         );
     }
@@ -180,47 +309,7 @@ fn register_agent(code: &str, id: &str, region: &str) -> Result<()> {
     Ok(())
 }
 
-async fn run_agent_foreground() -> Result<()> {
-    tracing::info!("starting SSM agent (foreground)");
-    let mut child = std::process::Command::new("amazon-ssm-agent")
-        .spawn()
-        .context("failed to start amazon-ssm-agent")?;
-
-    // Store PID before move — the child handle goes into spawn_blocking
-    // and we can't access it from the signal handler.
-    let child_pid = child.id();
-    let child_pid_i32 = i32::try_from(child_pid).context("SSM agent PID exceeds i32::MAX")?;
-    tracing::info!(pid = child_pid, "SSM agent started");
-
-    let mut sigterm = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
-    let mut sigint = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())?;
-
-    tokio::select! {
-        status = tokio::task::spawn_blocking(move || child.wait()) => {
-            let status = status??;
-            tracing::error!(exit_status = %status, "SSM agent exited unexpectedly");
-            stop_sshd();
-            anyhow::bail!("SSM agent exited unexpectedly: {status}");
-        }
-        _ = sigterm.recv() => {
-            tracing::info!("received SIGTERM, shutting down");
-        }
-        _ = sigint.recv() => {
-            tracing::info!("received SIGINT, shutting down");
-        }
-    }
-
-    // Targeted cleanup by PID, not pattern match.
-    // SAFETY: We spawned this PID and are sending a standard signal.
-    // Process may have already exited; ESRCH is expected and harmless.
-    tracing::debug!(pid = child_pid, "sending SIGTERM to SSM agent");
-    unsafe { libc::kill(child_pid_i32, libc::SIGTERM); }
-    stop_sshd();
-
-    tracing::info!("shutdown complete");
-    Ok(())
-}
-
+/// Stop the OpenSSH server. Best-effort — errors are logged but not propagated.
 fn stop_sshd() {
     tracing::debug!("stopping sshd");
     let _ = std::process::Command::new("service")
@@ -228,32 +317,22 @@ fn stop_sshd() {
         .status();
 }
 
-/// Stop all managed processes (external `stop` command).
+/// Stop all managed processes. Called by the external `stop` command.
 pub fn stop() -> Result<()> {
     tracing::info!("stopping baseline-ssh");
     let _ = std::process::Command::new("pkill")
         .args(["-x", "amazon-ssm-agent"])
         .status();
     stop_sshd();
+    release_pid_lock();
     tracing::info!("stopped");
     Ok(())
 }
 
 /// Check health of sshd and SSM agent. Returns error if either is not running.
 pub fn health_check() -> Result<()> {
-    let sshd_running = std::process::Command::new("pgrep")
-        .arg("sshd")
-        .stdout(std::process::Stdio::null())
-        .status()
-        .map(|s| s.success())
-        .unwrap_or(false);
-
-    let ssm_running = std::process::Command::new("pgrep")
-        .args(["-f", "amazon-ssm-agent"])
-        .stdout(std::process::Stdio::null())
-        .status()
-        .map(|s| s.success())
-        .unwrap_or(false);
+    let sshd_running = is_process_running("sshd");
+    let ssm_running = is_process_running("amazon-ssm-agent");
 
     println!("sshd: {}", if sshd_running { "running" } else { "stopped" });
     println!("ssm-agent: {}", if ssm_running { "running" } else { "stopped" });
@@ -275,4 +354,14 @@ pub fn health_check() -> Result<()> {
             if ssm_running { "running" } else { "stopped" },
         );
     }
+}
+
+/// Check if a process is running by name. Uses `pgrep -x` for exact match.
+fn is_process_running(name: &str) -> bool {
+    std::process::Command::new("pgrep")
+        .args(["-x", name])
+        .stdout(std::process::Stdio::null())
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false)
 }

@@ -75,8 +75,24 @@ pub fn detect() -> ResourceMetadata {
 
 fn try_resource_metadata() -> Option<ResourceMetadata> {
     tracing::debug!("trying {RESOURCE_METADATA_PATH}");
-    let content = std::fs::read_to_string(RESOURCE_METADATA_PATH).ok()?;
-    let parsed: ResourceMetadataJson = serde_json::from_str(&content).ok()?;
+    let content = match std::fs::read_to_string(RESOURCE_METADATA_PATH) {
+        Ok(c) => c,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            tracing::debug!("{RESOURCE_METADATA_PATH} not found, skipping");
+            return None;
+        }
+        Err(e) => {
+            tracing::warn!(error = %e, "failed to read {RESOURCE_METADATA_PATH}");
+            return None;
+        }
+    };
+    let parsed: ResourceMetadataJson = match serde_json::from_str(&content) {
+        Ok(p) => p,
+        Err(e) => {
+            tracing::warn!(error = %e, "malformed JSON in {RESOURCE_METADATA_PATH}");
+            return None;
+        }
+    };
     let name = parsed.resource_name.filter(|s| !s.is_empty())?;
     let arn = parsed.resource_arn.unwrap_or_default();
     tracing::info!(resource_name = %name, "detected resource from metadata");
@@ -88,8 +104,24 @@ fn try_resource_metadata() -> Option<ResourceMetadata> {
 
 fn try_processing_config() -> Option<ResourceMetadata> {
     tracing::debug!("trying {PROCESSING_CONFIG_PATH}");
-    let content = std::fs::read_to_string(PROCESSING_CONFIG_PATH).ok()?;
-    let parsed: ProcessingJobConfig = serde_json::from_str(&content).ok()?;
+    let content = match std::fs::read_to_string(PROCESSING_CONFIG_PATH) {
+        Ok(c) => c,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            tracing::debug!("{PROCESSING_CONFIG_PATH} not found, skipping");
+            return None;
+        }
+        Err(e) => {
+            tracing::warn!(error = %e, "failed to read {PROCESSING_CONFIG_PATH}");
+            return None;
+        }
+    };
+    let parsed: ProcessingJobConfig = match serde_json::from_str(&content) {
+        Ok(p) => p,
+        Err(e) => {
+            tracing::warn!(error = %e, "malformed JSON in {PROCESSING_CONFIG_PATH}");
+            return None;
+        }
+    };
     let name = parsed.processing_job_name.filter(|s| !s.is_empty())?;
     let arn = parsed.processing_job_arn.unwrap_or_default();
     tracing::info!(job_name = %name, "detected processing job");
