@@ -7,6 +7,7 @@
 //! avoid overriding standard shell vars like `HOME` or `PWD`.
 
 use std::io::Write;
+use std::os::unix::fs::OpenOptionsExt;
 
 /// Blocklist of env vars to exclude from /etc/environment.
 /// Must match the original sm-save-env exactly.
@@ -19,8 +20,13 @@ const BLOCKLIST_PREFIX: &str = "BASH_FUNC_";
 
 /// Save current environment to /etc/environment, matching sm-save-env behavior.
 /// Sets START_SSH=false before saving to prevent re-entry on SSH login.
+///
+/// File is written with mode 0600 (root-only) because the environment contains
+/// secrets like API keys and CodeArtifact tokens. PAM's pam_env runs as root
+/// when loading /etc/environment for new sessions, so 0600 is sufficient.
 pub fn save_environment(path: &str) -> anyhow::Result<()> {
-    // SAFETY: This runs early in daemon startup, single-threaded, before any SSH sessions.
+    // SAFETY: This runs early in daemon startup, single-threaded, before any
+    // SSH sessions. The tokio runtime is new_current_thread() with no other tasks.
     unsafe { std::env::set_var("START_SSH", "false") };
 
     let mut output = Vec::new();
@@ -33,13 +39,26 @@ pub fn save_environment(path: &str) -> anyhow::Result<()> {
             continue;
         }
 
+        // Strip newlines to prevent /etc/environment format corruption.
+        // A value containing \n would break the line-oriented format and could
+        // allow injection of arbitrary variables into SSH sessions.
+        let sanitized = value.replace('\n', "").replace('\r', "");
         // Escape single quotes in value (replace ' with '\'' )
-        let escaped = value.replace('\'', "'\\''");
+        let escaped = sanitized.replace('\'', "'\\''");
         writeln!(output, "{key}='{escaped}'")?;
     }
 
-    std::fs::write(path, &output)?;
-    tracing::info!("saved environment to {path}");
+    // Write with restricted permissions (0600) — /etc/environment contains
+    // secrets (API keys, tokens) and must not be world-readable.
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(path)?;
+    file.write_all(&output)?;
+
+    tracing::info!("saved environment to {path} (mode 0600)");
     Ok(())
 }
 
@@ -72,6 +91,14 @@ mod tests {
     }
 
     #[test]
+    fn newlines_stripped_from_values() {
+        let value = "line1\nBAR='injected'";
+        let sanitized = value.replace('\n', "").replace('\r', "");
+        assert_eq!(sanitized, "line1BAR='injected'");
+        assert!(!sanitized.contains('\n'));
+    }
+
+    #[test]
     fn save_to_tempfile() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("environment");
@@ -89,7 +116,30 @@ mod tests {
             assert!(!line.starts_with("PWD="), "PWD should be blocked");
         }
 
+        // Verify file permissions are 0600
+        use std::os::unix::fs::PermissionsExt;
+        let perms = std::fs::metadata(&path).unwrap().permissions();
+        assert_eq!(perms.mode() & 0o777, 0o600, "must be root-only readable");
+
         // SAFETY: Test cleanup, single-threaded.
         unsafe { std::env::remove_var("BASELINE_SSH_TEST_VAR") };
+    }
+
+    #[test]
+    fn save_strips_newlines() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("environment");
+        let path_str = path.to_str().unwrap();
+
+        // SAFETY: Test runs single-threaded, isolated env var name.
+        unsafe { std::env::set_var("BASELINE_SSH_NEWLINE_TEST", "line1\nline2") };
+        save_environment(path_str).unwrap();
+
+        let content = std::fs::read_to_string(&path).unwrap();
+        // Should be on a single line with newline stripped
+        assert!(content.contains("BASELINE_SSH_NEWLINE_TEST='line1line2'"));
+
+        // SAFETY: Test cleanup, single-threaded.
+        unsafe { std::env::remove_var("BASELINE_SSH_NEWLINE_TEST") };
     }
 }

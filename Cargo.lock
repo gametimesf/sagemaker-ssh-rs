@@ -494,6 +494,7 @@ dependencies = [
  "aws-sdk-sts",
  "baseline-ssh-shared",
  "clap",
+ "libc",
  "serde",
  "serde_json",
  "tempfile",

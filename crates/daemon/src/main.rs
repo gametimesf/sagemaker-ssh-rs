@@ -15,6 +15,7 @@
 mod env;
 mod metadata;
 
+use std::fs::OpenOptions;
 use std::path::Path;
 use std::time::Duration;
 
@@ -64,8 +65,10 @@ enum WaitAction {
 /// Path matches sagemaker-ssh-helper's marker so existing Dockerfiles that
 /// check for this file continue to work.
 const MARKER_FILE: &str = "/opt/sagemaker-ssh-helper/.ssh-configured";
-/// Written by `set-owner`, read at `start` to tag the SSM instance.
-const OWNER_FILE: &str = "/root/.sm-ssh-owner";
+/// Written by `set-owner` (runs as sagemaker-user), read at `start` (runs as root).
+/// Path matches sagemaker-ssh-helper's `~/.sm-ssh-owner` for the sagemaker-user account.
+/// Lives on EFS (/home/sagemaker-user) so the owner persists across app restarts.
+const OWNER_FILE: &str = "/home/sagemaker-user/.sm-ssh-owner";
 /// Touched by `wait stop` to unblock a `wait for` loop.
 const WAIT_SIGNAL: &str = "/tmp/baseline-ssh-wait-stopped";
 
@@ -189,6 +192,7 @@ fn patch_sshd_config(input: &str) -> String {
             !trimmed.starts_with("PermitRootLogin")
                 && !trimmed.starts_with("AuthorizedKeysFile")
                 && !trimmed.starts_with("ClientAliveInterval")
+                && !trimmed.starts_with("PasswordAuthentication")
         })
         .collect();
 
@@ -200,30 +204,52 @@ fn patch_sshd_config(input: &str) -> String {
     result.push_str("PermitRootLogin yes\n");
     result.push_str("AuthorizedKeysFile /etc/ssh/authorized_keys\n");
     result.push_str("ClientAliveInterval 15\n");
+    result.push_str("PasswordAuthentication no\n");
     result
 }
 
 fn cmd_set_owner(user_id: &str) -> Result<()> {
-    if Path::new(OWNER_FILE).exists() {
-        let existing = std::fs::read_to_string(OWNER_FILE)
-            .context("failed to read existing owner file")?;
-        tracing::info!("owner already set to: {}", existing.trim());
-        return Ok(());
-    }
+    set_owner(OWNER_FILE, user_id)
+}
 
-    std::fs::write(OWNER_FILE, user_id).context("failed to write owner file")?;
-    tracing::info!("set owner to: {user_id}");
-    Ok(())
+/// Write owner identity to a file. Skips if file already exists (EFS persistence).
+/// Uses O_CREAT|O_EXCL for atomic create-or-skip (no TOCTOU race).
+fn set_owner(path: &str, user_id: &str) -> Result<()> {
+    match OpenOptions::new().write(true).create_new(true).open(path) {
+        Ok(mut file) => {
+            use std::io::Write;
+            file.write_all(user_id.as_bytes())?;
+            tracing::info!("set owner to: {user_id}");
+            Ok(())
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+            let existing = std::fs::read_to_string(path)
+                .context("failed to read existing owner file")?;
+            tracing::info!("owner already set to: {}", existing.trim());
+            Ok(())
+        }
+        Err(e) => Err(anyhow::anyhow!("failed to write owner file: {e}")),
+    }
+}
+
+/// Read owner identity from file, returning "unknown" if missing.
+fn read_owner(path: &str) -> String {
+    std::fs::read_to_string(path)
+        .unwrap_or_else(|_| "unknown".to_string())
+        .trim()
+        .to_string()
 }
 
 async fn cmd_start() -> Result<()> {
     tracing::info!("starting baseline-ssh daemon");
 
+    // Kill any existing SSM agent from a previous run (makes start reentrant)
+    let _ = std::process::Command::new("pkill")
+        .args(["-x", "amazon-ssm-agent"])
+        .status();
+
     // 1. Read owner
-    let owner = std::fs::read_to_string(OWNER_FILE)
-        .unwrap_or_else(|_| "unknown".to_string())
-        .trim()
-        .to_string();
+    let owner = read_owner(OWNER_FILE);
     tracing::info!("owner: {owner}");
 
     // 2. Detect resource metadata
@@ -235,8 +261,11 @@ async fn cmd_start() -> Result<()> {
     );
 
     // 3. Detect region
-    let region = baseline_ssh_shared::aws::detect_region()
-        .unwrap_or_else(|| "us-west-2".to_string());
+    let region = baseline_ssh_shared::aws::detect_region();
+    if region.is_none() {
+        tracing::warn!("AWS region not found in environment, falling back to us-west-2");
+    }
+    let region = region.unwrap_or_else(|| "us-west-2".to_string());
     tracing::info!("region: {region}");
 
     // 4. Save environment
@@ -361,6 +390,11 @@ async fn cmd_start() -> Result<()> {
         .spawn()
         .context("failed to start amazon-ssm-agent")?;
 
+    // Store the PID so we can send targeted signals on cleanup.
+    // The child handle is moved into spawn_blocking, so we need the PID separately.
+    let child_pid = child.id();
+    tracing::info!("SSM agent PID: {child_pid}");
+
     // Set up signal handling
     let mut sigterm = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
     let mut sigint = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())?;
@@ -369,7 +403,6 @@ async fn cmd_start() -> Result<()> {
         status = tokio::task::spawn_blocking(move || child.wait()) => {
             let status = status??;
             tracing::error!("SSM agent exited: {status}");
-            // Stop sshd on agent exit
             let _ = std::process::Command::new("service").args(["ssh", "stop"]).status();
             anyhow::bail!("SSM agent exited unexpectedly: {status}");
         }
@@ -381,10 +414,8 @@ async fn cmd_start() -> Result<()> {
         }
     }
 
-    // Cleanup
-    let _ = std::process::Command::new("pkill")
-        .args(["-ef", "amazon-ssm-agent"])
-        .status();
+    // Cleanup: send targeted SIGTERM to the SSM agent by PID, not pkill pattern match
+    unsafe { libc::kill(child_pid as i32, libc::SIGTERM); }
     let _ = std::process::Command::new("service")
         .args(["ssh", "stop"])
         .status();
@@ -397,7 +428,7 @@ fn cmd_stop() -> Result<()> {
     tracing::info!("stopping baseline-ssh");
 
     let _ = std::process::Command::new("pkill")
-        .args(["-ef", "amazon-ssm-agent"])
+        .args(["-x", "amazon-ssm-agent"])
         .status();
     let _ = std::process::Command::new("service")
         .args(["ssh", "stop"])
@@ -469,7 +500,7 @@ async fn cmd_wait(seconds: u64) -> Result<()> {
                 }
 
                 log_counter += 1;
-                if log_counter.is_multiple_of(10) {
+                if log_counter % 10 == 0 {
                     // Log SSM agent status
                     let ssm_running = std::process::Command::new("pgrep")
                         .args(["-f", "amazon-ssm-agent"])
@@ -512,6 +543,7 @@ Port 22
 PermitRootLogin no
 AuthorizedKeysFile .ssh/authorized_keys
 ClientAliveInterval 0
+PasswordAuthentication yes
 UsePAM yes";
 
         let result = patch_sshd_config(input);
@@ -520,11 +552,13 @@ UsePAM yes";
         assert!(!result.contains("PermitRootLogin no"));
         assert!(!result.contains("AuthorizedKeysFile .ssh/authorized_keys"));
         assert!(!result.contains("ClientAliveInterval 0"));
+        assert!(!result.contains("PasswordAuthentication yes"));
 
         // New directives present
         assert!(result.contains("PermitRootLogin yes"));
         assert!(result.contains("AuthorizedKeysFile /etc/ssh/authorized_keys"));
         assert!(result.contains("ClientAliveInterval 15"));
+        assert!(result.contains("PasswordAuthentication no"));
 
         // Non-conflicting directives preserved
         assert!(result.contains("Port 22"));
@@ -568,5 +602,56 @@ PermitRootLogin no";
         assert!(result.contains("PermitRootLogin yes"));
         assert!(result.contains("AuthorizedKeysFile /etc/ssh/authorized_keys"));
         assert!(result.contains("ClientAliveInterval 15"));
+        assert!(result.contains("PasswordAuthentication no"));
+    }
+}
+
+#[cfg(test)]
+mod owner_tests {
+    use super::*;
+
+    #[test]
+    fn owner_file_path_matches_sagemaker_user_home() {
+        assert_eq!(OWNER_FILE, "/home/sagemaker-user/.sm-ssh-owner");
+        assert!(
+            !OWNER_FILE.starts_with("/root"),
+            "owner file must not be in /root (sagemaker-user can't write there)"
+        );
+    }
+
+    #[test]
+    fn set_owner_writes_user_id() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(".sm-ssh-owner");
+        let path_str = path.to_str().unwrap();
+
+        set_owner(path_str, "jacob.beaudin").unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "jacob.beaudin");
+    }
+
+    #[test]
+    fn set_owner_skips_if_exists() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(".sm-ssh-owner");
+        let path_str = path.to_str().unwrap();
+
+        set_owner(path_str, "jacob.beaudin").unwrap();
+        set_owner(path_str, "should-not-overwrite").unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "jacob.beaudin");
+    }
+
+    #[test]
+    fn read_owner_returns_trimmed_content() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(".sm-ssh-owner");
+        let path_str = path.to_str().unwrap();
+
+        std::fs::write(&path, "jacob.beaudin\n").unwrap();
+        assert_eq!(read_owner(path_str), "jacob.beaudin");
+    }
+
+    #[test]
+    fn read_owner_returns_unknown_when_missing() {
+        assert_eq!(read_owner("/nonexistent/path/.sm-ssh-owner"), "unknown");
     }
 }
