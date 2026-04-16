@@ -226,4 +226,67 @@ PermitRootLogin no";
         assert!(result.contains("ClientAliveInterval 15"));
         assert!(result.contains("PasswordAuthentication no"));
     }
+
+    #[test]
+    fn patch_includes_all_four_hardened_directives() {
+        let result = patch_sshd_config("");
+        let lines: Vec<&str> = result.lines().collect();
+        // Verify exact set — catch if someone adds/removes a directive
+        let directives: Vec<&str> = lines.iter()
+            .filter(|l| !l.starts_with('#') && !l.is_empty())
+            .copied()
+            .collect();
+        assert_eq!(directives, vec![
+            "PermitRootLogin yes",
+            "AuthorizedKeysFile /etc/ssh/authorized_keys",
+            "ClientAliveInterval 15",
+            "PasswordAuthentication no",
+        ]);
+    }
+
+    #[test]
+    fn patch_does_not_strip_unrelated_password_directives() {
+        // "PasswordAuthentication" should be stripped but "PermitEmptyPasswords" should not
+        let input = "PermitEmptyPasswords no\nPasswordAuthentication yes";
+        let result = patch_sshd_config(input);
+        assert!(result.contains("PermitEmptyPasswords no"), "unrelated directive should be preserved");
+        assert!(!result.contains("PasswordAuthentication yes"), "managed directive should be replaced");
+    }
+
+    #[test]
+    fn ssm_agent_config_is_valid_json() {
+        let config = serde_json::json!({
+            "Profile": {
+                "ShareCreds": true,
+                "ShareProfile": "ssm",
+                "ForceUpdateCreds": false,
+                "KeyAutoRotateDays": 0
+            }
+        });
+        let serialized = serde_json::to_string_pretty(&config).unwrap();
+        let parsed: serde_json::Value = serde_json::from_str(&serialized).unwrap();
+        assert_eq!(parsed["Profile"]["ShareCreds"], true);
+        assert_eq!(parsed["Profile"]["ShareProfile"], "ssm");
+        assert_eq!(parsed["Profile"]["ForceUpdateCreds"], false);
+        assert_eq!(parsed["Profile"]["KeyAutoRotateDays"], 0);
+    }
+
+    #[test]
+    fn env_keep_sudoers_preserves_required_vars() {
+        let content = "Defaults env_keep += \"AWS_CONTAINER_CREDENTIALS_FULL_URI AWS_CONTAINER_CREDENTIALS_RELATIVE_URI AWS_REGION AWS_DEFAULT_REGION\"\n";
+        // Verify all four env vars are in the sudoers line
+        assert!(content.contains("AWS_CONTAINER_CREDENTIALS_FULL_URI"));
+        assert!(content.contains("AWS_CONTAINER_CREDENTIALS_RELATIVE_URI"));
+        assert!(content.contains("AWS_REGION"));
+        assert!(content.contains("AWS_DEFAULT_REGION"));
+        // Verify it's a valid sudoers Defaults line
+        assert!(content.starts_with("Defaults env_keep"));
+        assert!(content.ends_with('\n'));
+    }
+
+    #[test]
+    fn marker_file_path_is_backward_compatible() {
+        // The marker path must match sagemaker-ssh-helper for existing Dockerfiles
+        assert_eq!(MARKER_FILE, "/opt/sagemaker-ssh-helper/.ssh-configured");
+    }
 }

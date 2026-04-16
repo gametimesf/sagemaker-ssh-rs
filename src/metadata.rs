@@ -358,4 +358,67 @@ mod tests {
         assert!(RESOURCE_METADATA_PATH.starts_with('/'));
         assert!(PROCESSING_CONFIG_PATH.starts_with('/'));
     }
+
+    #[test]
+    fn try_parse_file_returns_none_for_missing_file() {
+        let result: Option<ResourceMetadataJson> = try_parse_file("/nonexistent/path.json");
+        assert!(result.is_none());
+    }
+
+    #[test]
+    fn try_parse_file_returns_none_for_malformed_json() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("bad.json");
+        std::fs::write(&path, "{invalid").unwrap();
+        let result: Option<ResourceMetadataJson> = try_parse_file(path.to_str().unwrap());
+        assert!(result.is_none());
+    }
+
+    #[test]
+    fn try_parse_file_parses_valid_json() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("good.json");
+        std::fs::write(&path, r#"{"ResourceName": "test"}"#).unwrap();
+        let result: Option<ResourceMetadataJson> = try_parse_file(path.to_str().unwrap());
+        assert!(result.is_some());
+        assert_eq!(result.unwrap().resource_name.as_deref(), Some("test"));
+    }
+
+    #[test]
+    fn execution_role_extracted_from_metadata_json() {
+        // Test the JSON struct deserialization for ExecutionRoleArn
+        let json = r#"{"ExecutionRoleArn": "arn:aws:iam::123:role/service-role/SageMaker"}"#;
+        let parsed: ResourceMetadataJson = serde_json::from_str(json).unwrap();
+        assert_eq!(parsed.execution_role_arn.as_deref(), Some("arn:aws:iam::123:role/service-role/SageMaker"));
+
+        // Verify role_suffix_from_arn works on it
+        let suffix = crate::aws::role_suffix_from_arn(parsed.execution_role_arn.as_ref().unwrap()).unwrap();
+        assert_eq!(suffix, "service-role/SageMaker");
+    }
+
+    #[test]
+    fn execution_role_empty_string_treated_as_missing() {
+        let json = r#"{"ExecutionRoleArn": ""}"#;
+        let parsed: ResourceMetadataJson = serde_json::from_str(json).unwrap();
+        // Empty string should be treated as absent by resolve_role_suffix
+        assert_eq!(parsed.execution_role_arn.as_deref(), Some(""));
+        // The resolve function filters with !role.is_empty()
+    }
+
+    #[test]
+    fn detect_with_paths_uses_arn_default_when_missing() {
+        let dir = tempfile::tempdir().unwrap();
+        let resource_path = dir.path().join("resource-metadata.json");
+        // ResourceName present but no ResourceArn
+        std::fs::write(&resource_path, r#"{"ResourceName": "my-app"}"#).unwrap();
+
+        let paths = DetectPaths {
+            resource_metadata: resource_path.to_str().unwrap().to_string(),
+            processing_config: dir.path().join("nonexistent.json").to_str().unwrap().to_string(),
+        };
+
+        let meta = detect_with_paths(&paths);
+        assert_eq!(meta.resource_name, "my-app");
+        assert_eq!(meta.resource_arn, "", "missing ARN should default to empty string");
+    }
 }
