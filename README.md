@@ -137,13 +137,16 @@ Every managed instance is tagged for discovery and ownership tracking:
 
 ```
 src/
-  main.rs        CLI dispatch
-  configure.rs   sshd_config patching, SSM config, sudoers
-  start.rs       SSM activation, agent lifecycle, PID lock, signal handling
-  owner.rs       Set/read owner identity (atomic create, EFS persistence)
-  env.rs         /etc/environment persistence (0600, blocklist, newline sanitization)
+  main.rs        CLI parsing and subcommand dispatch
+  agent.rs       Daemon lifecycle orchestration, signal handling, cleanup
+  configure.rs   sshd_config patching, SSM config, sudoers, env_keep
+  env.rs         /etc/environment persistence (0600, blocklist, sanitization)
   metadata.rs    SageMaker resource detection (Studio, Training, Processing, Transform)
-  aws.rs         Region detection, IAM role suffix extraction from ARNs
+  owner.rs       Owner identity (atomic create, EFS persistence)
+  pidlock.rs     PID file lock (prevents concurrent daemon instances)
+  sshd.rs        OpenSSH server start/stop
+  ssm.rs         SSM activation, agent registration, instance deregistration
+  aws.rs         Region detection, IAM role suffix extraction
   tags.rs        SSM tag key constants
   wait.rs        Training/processing job wait-for-connection
 tests/
@@ -153,7 +156,6 @@ tests/
 ## Development
 
 ```sh
-# Run all unit tests (48 tests)
 cargo test
 
 # Strict linting

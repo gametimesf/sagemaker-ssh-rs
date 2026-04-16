@@ -17,12 +17,15 @@
 //! Set `RUST_LOG=baseline_ssh=debug` for verbose diagnostic output.
 //! All log lines use structured tracing fields for CloudWatch Logs Insights queries.
 
+mod agent;
 mod aws;
 mod configure;
 mod env;
 mod metadata;
 mod owner;
-mod start;
+mod pidlock;
+mod sshd;
+mod ssm;
 mod tags;
 mod wait;
 
@@ -106,9 +109,9 @@ async fn dispatch(cli: Cli) -> Result<()> {
     match cli.command {
         Commands::Configure => configure::apply(),
         Commands::SetOwner { user_id } => owner::set(owner::OWNER_FILE, &user_id),
-        Commands::Start => start::start().await,
-        Commands::Stop => start::stop(),
-        Commands::Status => start::health_check(),
+        Commands::Start => agent::run_daemon().await,
+        Commands::Stop => agent::stop_all(),
+        Commands::Status => agent::health_check(),
         Commands::Wait { action } => match action {
             WaitAction::For { seconds } => wait::block_until_signal(seconds).await,
             WaitAction::Stop => wait::send_stop_signal(),
