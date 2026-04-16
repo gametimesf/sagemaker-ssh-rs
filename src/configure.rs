@@ -31,6 +31,7 @@ pub fn apply() -> Result<()> {
     apply_sshd_config()?;
     write_ssm_agent_config()?;
     write_ssm_user_sudoers()?;
+    write_env_keep_sudoers()?;
     create_authorized_keys_dir()?;
     write_marker()?;
 
@@ -79,6 +80,21 @@ fn write_ssm_user_sudoers() -> Result<()> {
         "ssm-user ALL=(ALL) NOPASSWD:ALL\n",
     )
     .context("failed to write /etc/sudoers.d/ssm-agent-users")
+}
+
+/// Preserve AWS credential env vars through sudo so `sudo baseline-ssh start`
+/// can reach the SageMaker container metadata endpoint.
+///
+/// SageMaker injects `AWS_CONTAINER_CREDENTIALS_RELATIVE_URI` into the container.
+/// The LCC constructs `AWS_CONTAINER_CREDENTIALS_FULL_URI` from it. Without
+/// `env_keep`, sudo's default `env_reset` strips both, and the AWS SDK in the
+/// daemon has no credentials for SSM activation.
+fn write_env_keep_sudoers() -> Result<()> {
+    std::fs::write(
+        "/etc/sudoers.d/baseline-ssh-env-keep",
+        "Defaults env_keep += \"AWS_CONTAINER_CREDENTIALS_FULL_URI AWS_CONTAINER_CREDENTIALS_RELATIVE_URI AWS_REGION AWS_DEFAULT_REGION\"\n",
+    )
+    .context("failed to write /etc/sudoers.d/baseline-ssh-env-keep")
 }
 
 /// Create the directory where the client-side proxy deposits SSH public keys.

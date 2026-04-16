@@ -128,6 +128,11 @@ pub async fn start() -> Result<()> {
     tracing::debug!(pid = child_pid, "sending SIGTERM to SSM agent");
     unsafe { libc::kill(child_pid_i32, libc::SIGTERM); }
     stop_sshd();
+
+    // Best-effort SSM deregistration to avoid orphaned managed instances.
+    // If this fails (e.g., network gone), the cleanup command handles it later.
+    deregister_managed_instance(&region).await;
+
     release_pid_lock();
 
     tracing::info!("shutdown complete");
@@ -320,6 +325,47 @@ fn register_agent(code: &str, id: &str, region: &str) -> Result<()> {
     }
     tracing::info!("SSM agent registered");
     Ok(())
+}
+
+/// Best-effort SSM managed instance deregistration on shutdown.
+///
+/// Reads the instance ID from the SSM registration file (written by
+/// `amazon-ssm-agent -register`) and calls `ssm:DeregisterManagedInstance`.
+/// Failures are logged but not propagated — the proxy's `cleanup` command
+/// handles stale instances.
+async fn deregister_managed_instance(region: &str) {
+    let registration_path = "/var/lib/amazon/ssm/registration";
+    let instance_id = match std::fs::read_to_string(registration_path) {
+        Ok(content) => {
+            serde_json::from_str::<serde_json::Value>(&content)
+                .ok()
+                .and_then(|json| json.get("ManagedInstanceID").and_then(|v| v.as_str()).map(String::from))
+        }
+        Err(_) => None,
+    };
+
+    let Some(instance_id) = instance_id else {
+        tracing::debug!("no SSM registration file found, skipping deregistration");
+        return;
+    };
+
+    tracing::info!(instance_id = %instance_id, "deregistering SSM managed instance");
+
+    let sdk_config = aws_config::defaults(aws_config::BehaviorVersion::latest())
+        .region(aws_config::Region::new(region.to_string()))
+        .load()
+        .await;
+    let ssm_client = aws_sdk_ssm::Client::new(&sdk_config);
+
+    match ssm_client
+        .deregister_managed_instance()
+        .instance_id(&instance_id)
+        .send()
+        .await
+    {
+        Ok(_) => tracing::info!(instance_id = %instance_id, "SSM instance deregistered"),
+        Err(e) => tracing::warn!(instance_id = %instance_id, error = %e, "SSM deregistration failed (non-fatal)"),
+    }
 }
 
 /// Stop the OpenSSH server. Best-effort — errors are logged but not propagated.
