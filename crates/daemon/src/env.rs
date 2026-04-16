@@ -42,7 +42,7 @@ pub fn save_environment(path: &str) -> anyhow::Result<()> {
         // Strip newlines to prevent /etc/environment format corruption.
         // A value containing \n would break the line-oriented format and could
         // allow injection of arbitrary variables into SSH sessions.
-        let sanitized = value.replace('\n', "").replace('\r', "");
+        let sanitized = value.replace(['\n', '\r'], "");
         // Escape single quotes in value (replace ' with '\'' )
         let escaped = sanitized.replace('\'', "'\\''");
         writeln!(output, "{key}='{escaped}'")?;
@@ -93,7 +93,7 @@ mod tests {
     #[test]
     fn newlines_stripped_from_values() {
         let value = "line1\nBAR='injected'";
-        let sanitized = value.replace('\n', "").replace('\r', "");
+        let sanitized = value.replace(['\n', '\r'], "");
         assert_eq!(sanitized, "line1BAR='injected'");
         assert!(!sanitized.contains('\n'));
     }
