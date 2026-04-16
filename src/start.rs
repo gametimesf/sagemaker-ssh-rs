@@ -140,37 +140,50 @@ struct Activation {
     code: String,
 }
 
-/// Acquire the PID lock. If a previous daemon is still running, kill it.
-/// If the PID file is stale (process no longer exists), remove it and proceed.
+/// Acquire the PID lock using the default path.
 fn acquire_pid_lock() -> Result<()> {
-    if Path::new(PID_FILE).exists() {
-        if let Ok(contents) = std::fs::read_to_string(PID_FILE)
+    acquire_pid_lock_at(PID_FILE)
+}
+
+/// Remove the PID file on shutdown using the default path.
+fn release_pid_lock() {
+    release_pid_lock_at(PID_FILE);
+}
+
+/// Acquire a PID lock at the given path. If a previous daemon is still running,
+/// kill it. If the PID file is stale (process no longer exists), remove it.
+///
+/// Accepts a path parameter so tests can use a temp directory.
+pub(crate) fn acquire_pid_lock_at(pid_file: &str) -> Result<()> {
+    if Path::new(pid_file).exists() {
+        if let Ok(contents) = std::fs::read_to_string(pid_file)
             && let Ok(old_pid) = contents.trim().parse::<i32>() {
                 // Check if the process is still alive (signal 0 = existence check)
+                // SAFETY: Sending signal 0 is a non-destructive existence check.
                 let alive = unsafe { libc::kill(old_pid, 0) } == 0;
                 if alive {
                     tracing::warn!(old_pid, "killing previous baseline-ssh daemon");
+                    // SAFETY: We are sending SIGTERM to a known daemon PID.
                     unsafe { libc::kill(old_pid, libc::SIGTERM); }
-                    // Brief wait for cleanup
                     std::thread::sleep(std::time::Duration::from_millis(500));
                 } else {
                     tracing::debug!(old_pid, "stale PID file, previous daemon already exited");
                 }
             }
-        let _ = std::fs::remove_file(PID_FILE);
+        let _ = std::fs::remove_file(pid_file);
     }
 
     let pid = std::process::id();
-    std::fs::write(PID_FILE, pid.to_string())
-        .context(format!("failed to write PID file {PID_FILE}"))?;
-    tracing::debug!(pid, "acquired PID lock");
+    std::fs::write(pid_file, pid.to_string())
+        .context(format!("failed to write PID file {pid_file}"))?;
+    tracing::debug!(pid, path = pid_file, "acquired PID lock");
     Ok(())
 }
 
-/// Remove the PID file on shutdown.
-fn release_pid_lock() {
-    let _ = std::fs::remove_file(PID_FILE);
-    tracing::debug!("released PID lock");
+/// Remove a PID lock file at the given path.
+pub(crate) fn release_pid_lock_at(pid_file: &str) {
+    let _ = std::fs::remove_file(pid_file);
+    tracing::debug!(path = pid_file, "released PID lock");
 }
 
 /// Start the OpenSSH server.
@@ -364,4 +377,123 @@ fn is_process_running(name: &str) -> bool {
         .status()
         .map(|s| s.success())
         .unwrap_or(false)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pid_lock_writes_current_pid() {
+        let dir = tempfile::tempdir().unwrap();
+        let pid_file = dir.path().join("baseline-ssh.pid");
+        let pid_file_str = pid_file.to_str().unwrap();
+
+        acquire_pid_lock_at(pid_file_str).unwrap();
+
+        let contents = std::fs::read_to_string(&pid_file).unwrap();
+        let written_pid: u32 = contents.trim().parse().unwrap();
+        assert_eq!(written_pid, std::process::id());
+    }
+
+    #[test]
+    fn pid_lock_cleans_stale_pid() {
+        let dir = tempfile::tempdir().unwrap();
+        let pid_file = dir.path().join("baseline-ssh.pid");
+        let pid_file_str = pid_file.to_str().unwrap();
+
+        // Write a PID that definitely doesn't exist
+        std::fs::write(&pid_file, "999999999").unwrap();
+
+        // Should succeed — detect stale, remove, write new
+        acquire_pid_lock_at(pid_file_str).unwrap();
+
+        let contents = std::fs::read_to_string(&pid_file).unwrap();
+        let new_pid: u32 = contents.trim().parse().unwrap();
+        assert_eq!(new_pid, std::process::id());
+    }
+
+    #[test]
+    fn pid_lock_handles_corrupted_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let pid_file = dir.path().join("baseline-ssh.pid");
+        let pid_file_str = pid_file.to_str().unwrap();
+
+        // Write non-numeric content
+        std::fs::write(&pid_file, "not-a-number\n").unwrap();
+
+        // Should not panic — should overwrite with valid PID
+        acquire_pid_lock_at(pid_file_str).unwrap();
+
+        let contents = std::fs::read_to_string(&pid_file).unwrap();
+        let new_pid: u32 = contents.trim().parse().unwrap();
+        assert_eq!(new_pid, std::process::id());
+    }
+
+    #[test]
+    fn pid_lock_handles_empty_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let pid_file = dir.path().join("baseline-ssh.pid");
+        let pid_file_str = pid_file.to_str().unwrap();
+
+        std::fs::write(&pid_file, "").unwrap();
+
+        acquire_pid_lock_at(pid_file_str).unwrap();
+
+        let contents = std::fs::read_to_string(&pid_file).unwrap();
+        assert!(!contents.is_empty());
+    }
+
+    #[test]
+    fn release_pid_lock_removes_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let pid_file = dir.path().join("baseline-ssh.pid");
+        let pid_file_str = pid_file.to_str().unwrap();
+
+        std::fs::write(&pid_file, "12345").unwrap();
+        assert!(pid_file.exists());
+
+        release_pid_lock_at(pid_file_str);
+
+        assert!(!pid_file.exists());
+    }
+
+    #[test]
+    fn release_pid_lock_noop_when_missing() {
+        let dir = tempfile::tempdir().unwrap();
+        let pid_file = dir.path().join("baseline-ssh.pid");
+        let pid_file_str = pid_file.to_str().unwrap();
+
+        // Should not panic when file doesn't exist
+        release_pid_lock_at(pid_file_str);
+    }
+
+    #[test]
+    fn build_ssm_tags_produces_five_tags() {
+        let tags = build_ssm_tags("owner", "creator", "12345", "my-app", "arn:test").unwrap();
+        assert_eq!(tags.len(), 5);
+
+        let keys: Vec<&str> = tags.iter().map(|t| t.key()).collect();
+        assert!(keys.contains(&"SSHOwner"));
+        assert!(keys.contains(&"SSHCreator"));
+        assert!(keys.contains(&"SSHTimestamp"));
+        assert!(keys.contains(&"SSHResourceName"));
+        assert!(keys.contains(&"SSHResourceArn"));
+    }
+
+    #[test]
+    fn build_ssm_tags_preserves_values() {
+        let tags = build_ssm_tags("jacob.beaudin", "AROA:session", "1713300000", "default", "arn:aws:sagemaker:us-west-2:123:app").unwrap();
+
+        let find_value = |key: &str| -> &str {
+            tags.iter()
+                .find(|t| t.key() == key)
+                .map(|t| t.value())
+                .unwrap_or_default()
+        };
+
+        assert_eq!(find_value("SSHOwner"), "jacob.beaudin");
+        assert_eq!(find_value("SSHTimestamp"), "1713300000");
+        assert_eq!(find_value("SSHResourceName"), "default");
+    }
 }

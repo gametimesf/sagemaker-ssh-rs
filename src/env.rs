@@ -135,15 +135,104 @@ mod tests {
         let path = dir.path().join("environment");
         let path_str = path.to_str().unwrap();
 
-        // SAFETY: Test runs single-threaded, isolated env var name.
         unsafe { std::env::set_var("BASELINE_SSH_NEWLINE_TEST", "line1\nline2") };
         save_environment(path_str).unwrap();
 
         let content = std::fs::read_to_string(&path).unwrap();
-        // Should be on a single line with newline stripped
         assert!(content.contains("BASELINE_SSH_NEWLINE_TEST='line1line2'"));
 
-        // SAFETY: Test cleanup, single-threaded.
         unsafe { std::env::remove_var("BASELINE_SSH_NEWLINE_TEST") };
+    }
+
+    #[test]
+    fn save_strips_carriage_returns() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("environment");
+        let path_str = path.to_str().unwrap();
+
+        unsafe { std::env::set_var("BASELINE_SSH_CR_TEST", "line1\rline2") };
+        save_environment(path_str).unwrap();
+
+        let content = std::fs::read_to_string(&path).unwrap();
+        assert!(content.contains("BASELINE_SSH_CR_TEST='line1line2'"));
+
+        unsafe { std::env::remove_var("BASELINE_SSH_CR_TEST") };
+    }
+
+    #[test]
+    fn save_handles_equals_in_values() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("environment");
+        let path_str = path.to_str().unwrap();
+
+        unsafe { std::env::set_var("BASELINE_SSH_EQ_TEST", "key=value=more") };
+        save_environment(path_str).unwrap();
+
+        let content = std::fs::read_to_string(&path).unwrap();
+        assert!(content.contains("BASELINE_SSH_EQ_TEST='key=value=more'"));
+
+        unsafe { std::env::remove_var("BASELINE_SSH_EQ_TEST") };
+    }
+
+    #[test]
+    fn save_handles_empty_value() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("environment");
+        let path_str = path.to_str().unwrap();
+
+        unsafe { std::env::set_var("BASELINE_SSH_EMPTY_TEST", "") };
+        save_environment(path_str).unwrap();
+
+        let content = std::fs::read_to_string(&path).unwrap();
+        assert!(content.contains("BASELINE_SSH_EMPTY_TEST=''"));
+
+        unsafe { std::env::remove_var("BASELINE_SSH_EMPTY_TEST") };
+    }
+
+    #[test]
+    fn save_handles_mixed_quotes() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("environment");
+        let path_str = path.to_str().unwrap();
+
+        unsafe { std::env::set_var("BASELINE_SSH_QUOTE_TEST", r#"it's a "test""#) };
+        save_environment(path_str).unwrap();
+
+        let content = std::fs::read_to_string(&path).unwrap();
+        // Double quotes pass through, single quotes escaped as '\''
+        assert!(content.contains(r#"BASELINE_SSH_QUOTE_TEST='it'\''s a "test"'"#));
+
+        unsafe { std::env::remove_var("BASELINE_SSH_QUOTE_TEST") };
+    }
+
+    #[test]
+    fn save_overrides_start_ssh_to_false() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("environment");
+        let path_str = path.to_str().unwrap();
+
+        unsafe { std::env::set_var("START_SSH", "true") };
+        save_environment(path_str).unwrap();
+
+        let content = std::fs::read_to_string(&path).unwrap();
+        assert!(content.contains("START_SSH='false'"));
+        assert!(!content.contains("START_SSH='true'"));
+
+        unsafe { std::env::remove_var("START_SSH") };
+    }
+
+    #[test]
+    fn save_filters_bash_func_prefix() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("environment");
+        let path_str = path.to_str().unwrap();
+
+        unsafe { std::env::set_var("BASH_FUNC_test%%", "() { :; }") };
+        save_environment(path_str).unwrap();
+
+        let content = std::fs::read_to_string(&path).unwrap();
+        assert!(!content.contains("BASH_FUNC_"), "BASH_FUNC_ prefix should be filtered");
+
+        unsafe { std::env::remove_var("BASH_FUNC_test%%") };
     }
 }

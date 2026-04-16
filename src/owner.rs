@@ -92,4 +92,45 @@ mod tests {
     fn read_returns_unknown_when_missing() {
         assert_eq!(read("/nonexistent/path/.sm-ssh-owner"), "unknown");
     }
+
+    #[test]
+    fn set_atomic_under_concurrent_threads() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(".sm-ssh-owner");
+        let path_str = path.to_str().unwrap().to_string();
+
+        // Spawn 10 threads that all try to set-owner simultaneously
+        let handles: Vec<_> = (0..10)
+            .map(|i| {
+                let p = path_str.clone();
+                std::thread::spawn(move || set(&p, &format!("user-{i}")))
+            })
+            .collect();
+
+        let results: Vec<_> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+
+        // All threads should succeed (first writer wins, rest skip)
+        assert!(results.iter().all(|r| r.is_ok()));
+
+        // Exactly one user should have been written (no torn writes)
+        let content = std::fs::read_to_string(&path).unwrap();
+        assert!(content.starts_with("user-"), "one user should win: {content}");
+        assert!(!content.contains('\n'), "should be single value, no torn writes");
+    }
+
+    #[test]
+    fn set_preserves_content_on_reentry() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(".sm-ssh-owner");
+        let path_str = path.to_str().unwrap();
+
+        set(path_str, "alice").unwrap();
+        let before = std::fs::read_to_string(&path).unwrap();
+
+        set(path_str, "bob").unwrap();
+        let after = std::fs::read_to_string(&path).unwrap();
+
+        assert_eq!(before, after, "file content must not change on re-entry");
+        assert_eq!(after, "alice");
+    }
 }

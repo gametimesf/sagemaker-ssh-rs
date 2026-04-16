@@ -84,4 +84,21 @@ mod tests {
         let arn = "arn:aws:iam::123456789012:user/SomeUser";
         assert!(role_suffix_from_arn(arn).is_err());
     }
+
+    #[test]
+    fn role_suffix_empty_after_prefix() {
+        let arn = "arn:aws:iam::123456789012:role/";
+        assert!(role_suffix_from_arn(arn).is_err());
+    }
+
+    #[test]
+    fn role_suffix_govcloud() {
+        let arn = "arn:aws-us-gov:iam::123456789012:role/GovRole";
+        assert_eq!(role_suffix_from_arn(arn).unwrap(), "GovRole");
+    }
+
+    // NOTE: detect_region() reads from real env vars (AWS_REGION, AWS_DEFAULT_REGION).
+    // Testing it in unit tests is fragile because cargo test runs tests in parallel
+    // and env var mutations leak between threads. detect_region is tested via the
+    // container integration test (tests/container.sh) which controls the env.
 }

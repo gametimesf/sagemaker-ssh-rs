@@ -12,26 +12,42 @@
 use anyhow::Result;
 use serde::Deserialize;
 
-const RESOURCE_METADATA_PATH: &str = "/opt/ml/metadata/resource-metadata.json";
-const PROCESSING_CONFIG_PATH: &str = "/opt/ml/config/processingjobconfig.json";
+/// Default paths for SageMaker metadata files.
+pub const RESOURCE_METADATA_PATH: &str = "/opt/ml/metadata/resource-metadata.json";
+pub const PROCESSING_CONFIG_PATH: &str = "/opt/ml/config/processingjobconfig.json";
 
 /// Detected SageMaker resource metadata.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ResourceMetadata {
     pub resource_name: String,
     pub resource_arn: String,
 }
 
+/// Configurable paths for metadata detection. Allows testing with temp directories.
+pub struct DetectPaths {
+    pub resource_metadata: String,
+    pub processing_config: String,
+}
+
+impl Default for DetectPaths {
+    fn default() -> Self {
+        Self {
+            resource_metadata: RESOURCE_METADATA_PATH.to_string(),
+            processing_config: PROCESSING_CONFIG_PATH.to_string(),
+        }
+    }
+}
+
 #[derive(Deserialize)]
-struct ResourceMetadataJson {
+pub(crate) struct ResourceMetadataJson {
     #[serde(alias = "ResourceName")]
-    resource_name: Option<String>,
+    pub resource_name: Option<String>,
     #[serde(alias = "ResourceArn")]
-    resource_arn: Option<String>,
+    pub resource_arn: Option<String>,
     #[serde(alias = "ExecutionRoleArn")]
-    execution_role_arn: Option<String>,
+    pub execution_role_arn: Option<String>,
     #[serde(alias = "DomainId")]
-    domain_id: Option<String>,
+    pub domain_id: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -42,23 +58,44 @@ struct ProcessingJobConfig {
     processing_job_arn: Option<String>,
 }
 
+/// Detect SageMaker resource metadata using default system paths.
+pub fn detect() -> ResourceMetadata {
+    detect_with_paths(&DetectPaths::default())
+}
+
 /// Detect SageMaker resource metadata from files and env vars.
 ///
 /// Priority order matches sm-init-ssm:
-///   1. /opt/ml/metadata/resource-metadata.json (Studio, Notebook)
-///   2. /opt/ml/config/processingjobconfig.json (Processing)
+///   1. resource-metadata.json (Studio, Notebook)
+///   2. processingjobconfig.json (Processing)
 ///   3. TRAINING_JOB_NAME / TRAINING_JOB_ARN env vars
 ///   4. TRANSFORM_JOB_ARN env var
 ///   5. Fallback: "unknown" (endpoint)
-pub fn detect() -> ResourceMetadata {
+pub fn detect_with_paths(paths: &DetectPaths) -> ResourceMetadata {
     tracing::debug!("detecting SageMaker resource metadata");
 
-    if let Some(m) = try_resource_metadata() {
+    if let Some(m) = try_parse_file::<ResourceMetadataJson>(&paths.resource_metadata)
+        .and_then(|parsed| {
+            let name = parsed.resource_name.filter(|s| !s.is_empty())?;
+            let arn = parsed.resource_arn.unwrap_or_default();
+            tracing::info!(resource_name = %name, "detected resource from metadata");
+            Some(ResourceMetadata { resource_name: name, resource_arn: arn })
+        })
+    {
         return m;
     }
-    if let Some(m) = try_processing_config() {
+
+    if let Some(m) = try_parse_file::<ProcessingJobConfig>(&paths.processing_config)
+        .and_then(|parsed| {
+            let name = parsed.processing_job_name.filter(|s| !s.is_empty())?;
+            let arn = parsed.processing_job_arn.unwrap_or_default();
+            tracing::info!(job_name = %name, "detected processing job");
+            Some(ResourceMetadata { resource_name: name, resource_arn: arn })
+        })
+    {
         return m;
     }
+
     if let Some(m) = try_training_env() {
         return m;
     }
@@ -73,62 +110,28 @@ pub fn detect() -> ResourceMetadata {
     }
 }
 
-fn try_resource_metadata() -> Option<ResourceMetadata> {
-    tracing::debug!("trying {RESOURCE_METADATA_PATH}");
-    let content = match std::fs::read_to_string(RESOURCE_METADATA_PATH) {
+/// Try to read and parse a JSON file. Distinguishes file-not-found (debug)
+/// from parse errors (warn) in logging.
+fn try_parse_file<T: serde::de::DeserializeOwned>(path: &str) -> Option<T> {
+    tracing::debug!("trying {path}");
+    let content = match std::fs::read_to_string(path) {
         Ok(c) => c,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            tracing::debug!("{RESOURCE_METADATA_PATH} not found, skipping");
+            tracing::debug!("{path} not found, skipping");
             return None;
         }
         Err(e) => {
-            tracing::warn!(error = %e, "failed to read {RESOURCE_METADATA_PATH}");
+            tracing::warn!(error = %e, "failed to read {path}");
             return None;
         }
     };
-    let parsed: ResourceMetadataJson = match serde_json::from_str(&content) {
-        Ok(p) => p,
+    match serde_json::from_str(&content) {
+        Ok(parsed) => Some(parsed),
         Err(e) => {
-            tracing::warn!(error = %e, "malformed JSON in {RESOURCE_METADATA_PATH}");
-            return None;
+            tracing::warn!(error = %e, "malformed JSON in {path}");
+            None
         }
-    };
-    let name = parsed.resource_name.filter(|s| !s.is_empty())?;
-    let arn = parsed.resource_arn.unwrap_or_default();
-    tracing::info!(resource_name = %name, "detected resource from metadata");
-    Some(ResourceMetadata {
-        resource_name: name,
-        resource_arn: arn,
-    })
-}
-
-fn try_processing_config() -> Option<ResourceMetadata> {
-    tracing::debug!("trying {PROCESSING_CONFIG_PATH}");
-    let content = match std::fs::read_to_string(PROCESSING_CONFIG_PATH) {
-        Ok(c) => c,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            tracing::debug!("{PROCESSING_CONFIG_PATH} not found, skipping");
-            return None;
-        }
-        Err(e) => {
-            tracing::warn!(error = %e, "failed to read {PROCESSING_CONFIG_PATH}");
-            return None;
-        }
-    };
-    let parsed: ProcessingJobConfig = match serde_json::from_str(&content) {
-        Ok(p) => p,
-        Err(e) => {
-            tracing::warn!(error = %e, "malformed JSON in {PROCESSING_CONFIG_PATH}");
-            return None;
-        }
-    };
-    let name = parsed.processing_job_name.filter(|s| !s.is_empty())?;
-    let arn = parsed.processing_job_arn.unwrap_or_default();
-    tracing::info!(job_name = %name, "detected processing job");
-    Some(ResourceMetadata {
-        resource_name: name,
-        resource_arn: arn,
-    })
+    }
 }
 
 fn try_training_env() -> Option<ResourceMetadata> {
@@ -153,11 +156,9 @@ fn try_transform_env() -> Option<ResourceMetadata> {
     })
 }
 
-/// Read and parse resource-metadata.json once. Used by both `detect()` and
-/// `resolve_role_suffix()` to avoid redundant file reads.
+/// Read and parse resource-metadata.json from the default path.
 fn read_resource_metadata() -> Option<ResourceMetadataJson> {
-    let content = std::fs::read_to_string(RESOURCE_METADATA_PATH).ok()?;
-    serde_json::from_str(&content).ok()
+    try_parse_file(RESOURCE_METADATA_PATH)
 }
 
 /// Resolve the IAM role suffix for SSM activation.
@@ -189,9 +190,7 @@ pub async fn resolve_role_suffix() -> Result<String> {
                 tracing::info!(role = %suffix, "using execution role from metadata");
                 return Ok(suffix);
             }
-        tracing::debug!(
-            "ExecutionRoleArn not found in resource-metadata.json"
-        );
+        tracing::debug!("ExecutionRoleArn not found in resource-metadata.json");
     }
 
     // 3. Try describe-domain API (Studio-specific fallback)
@@ -214,10 +213,6 @@ pub async fn resolve_role_suffix() -> Result<String> {
 }
 
 /// Try to get the execution role from the SageMaker domain via describe-domain.
-///
-/// This is the fallback when resource-metadata.json doesn't have ExecutionRoleArn
-/// (common in older Studio setups). Shells out to the AWS CLI because the daemon
-/// doesn't depend on aws-sdk-sagemaker.
 async fn try_describe_domain(domain_id: &str) -> Option<String> {
     tracing::debug!(domain_id, "calling aws sagemaker describe-domain");
 
@@ -252,12 +247,22 @@ mod tests {
     use super::*;
 
     #[test]
-    fn parse_resource_metadata() {
+    fn parse_resource_metadata_all_fields() {
         let json = r#"{"ResourceName": "my-space", "ResourceArn": "arn:aws:sagemaker:us-west-2:123:app/d-xxx/my-space/JupyterLab/default", "ExecutionRoleArn": "arn:aws:iam::123:role/my-execution-role", "DomainId": "d-xxx"}"#;
         let parsed: ResourceMetadataJson = serde_json::from_str(json).unwrap();
         assert_eq!(parsed.resource_name.as_deref(), Some("my-space"));
         assert_eq!(parsed.execution_role_arn.as_deref(), Some("arn:aws:iam::123:role/my-execution-role"));
         assert_eq!(parsed.domain_id.as_deref(), Some("d-xxx"));
+    }
+
+    #[test]
+    fn parse_resource_metadata_missing_optional_fields() {
+        let json = r#"{"ResourceName": "my-space"}"#;
+        let parsed: ResourceMetadataJson = serde_json::from_str(json).unwrap();
+        assert_eq!(parsed.resource_name.as_deref(), Some("my-space"));
+        assert!(parsed.resource_arn.is_none());
+        assert!(parsed.execution_role_arn.is_none());
+        assert!(parsed.domain_id.is_none());
     }
 
     #[test]
@@ -268,19 +273,84 @@ mod tests {
     }
 
     #[test]
-    fn transform_name_from_arn() {
+    fn transform_name_extracted_from_arn() {
         let arn = "arn:aws:sagemaker:us-west-2:123:transform-job/my-transform";
         let name = arn.rsplit('/').next().unwrap();
         assert_eq!(name, "my-transform");
     }
 
     #[test]
-    fn detect_fallback_returns_unknown() {
-        // When no metadata sources exist, detect() should return "unknown", not empty strings
-        // This test runs outside SageMaker so no metadata files exist
+    fn detect_fallback_returns_unknown_not_empty() {
         let meta = detect();
         assert_eq!(meta.resource_name, "unknown");
         assert_eq!(meta.resource_arn, "unknown");
+    }
+
+    #[test]
+    fn detect_resource_metadata_takes_priority_over_processing() {
+        let dir = tempfile::tempdir().unwrap();
+
+        let resource_path = dir.path().join("resource-metadata.json");
+        std::fs::write(&resource_path, r#"{"ResourceName": "studio-app", "ResourceArn": "arn:studio"}"#).unwrap();
+
+        let processing_path = dir.path().join("processingjobconfig.json");
+        std::fs::write(&processing_path, r#"{"ProcessingJobName": "proc-job", "ProcessingJobArn": "arn:proc"}"#).unwrap();
+
+        let paths = DetectPaths {
+            resource_metadata: resource_path.to_str().unwrap().to_string(),
+            processing_config: processing_path.to_str().unwrap().to_string(),
+        };
+
+        let meta = detect_with_paths(&paths);
+        assert_eq!(meta.resource_name, "studio-app", "resource-metadata should take priority");
+    }
+
+    #[test]
+    fn detect_falls_through_to_processing_when_resource_metadata_missing() {
+        let dir = tempfile::tempdir().unwrap();
+
+        let processing_path = dir.path().join("processingjobconfig.json");
+        std::fs::write(&processing_path, r#"{"ProcessingJobName": "proc-job", "ProcessingJobArn": "arn:proc"}"#).unwrap();
+
+        let paths = DetectPaths {
+            resource_metadata: dir.path().join("nonexistent.json").to_str().unwrap().to_string(),
+            processing_config: processing_path.to_str().unwrap().to_string(),
+        };
+
+        let meta = detect_with_paths(&paths);
+        assert_eq!(meta.resource_name, "proc-job");
+    }
+
+    #[test]
+    fn detect_skips_empty_resource_name() {
+        let dir = tempfile::tempdir().unwrap();
+
+        let resource_path = dir.path().join("resource-metadata.json");
+        std::fs::write(&resource_path, r#"{"ResourceName": "", "ResourceArn": "arn:empty"}"#).unwrap();
+
+        let paths = DetectPaths {
+            resource_metadata: resource_path.to_str().unwrap().to_string(),
+            processing_config: dir.path().join("nonexistent.json").to_str().unwrap().to_string(),
+        };
+
+        let meta = detect_with_paths(&paths);
+        assert_eq!(meta.resource_name, "unknown", "empty name should fall through to unknown");
+    }
+
+    #[test]
+    fn detect_handles_malformed_json() {
+        let dir = tempfile::tempdir().unwrap();
+
+        let resource_path = dir.path().join("resource-metadata.json");
+        std::fs::write(&resource_path, "not valid json {{{").unwrap();
+
+        let paths = DetectPaths {
+            resource_metadata: resource_path.to_str().unwrap().to_string(),
+            processing_config: dir.path().join("nonexistent.json").to_str().unwrap().to_string(),
+        };
+
+        let meta = detect_with_paths(&paths);
+        assert_eq!(meta.resource_name, "unknown", "malformed JSON should fall through");
     }
 
     #[test]
