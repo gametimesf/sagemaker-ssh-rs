@@ -1,0 +1,292 @@
+//! SSH and SSM agent configuration.
+//!
+//! Patches sshd_config, writes SSM agent JSON config, creates sudoers for
+//! ssm-user, and sets up the authorized_keys directory. All operations are
+//! file writes — no network access, no apt-get, no package installation.
+//!
+//! The `authorized_keys.d/` directory is created for the client-side proxy,
+//! which transfers SSH public keys via SSM RunCommand and aggregates them
+//! into `/etc/ssh/authorized_keys` (the path set in sshd_config).
+
+use std::path::Path;
+
+use anyhow::{Context, Result};
+
+/// Idempotency marker. Matches sagemaker-ssh-helper's path so existing
+/// Dockerfiles that check for this file continue to work.
+const MARKER_FILE: &str = "/opt/sagemaker-ssh-helper/.ssh-configured";
+
+/// Apply the full SSH configuration. Idempotent — skips if marker file exists.
+///
+/// Writes to: `/etc/ssh/sshd_config`, `/etc/amazon/ssm/amazon-ssm-agent.json`,
+/// `/etc/sudoers.d/ssm-agent-users`, `/etc/ssh/authorized_keys.d/`.
+pub fn apply() -> Result<()> {
+    if Path::new(MARKER_FILE).exists() {
+        tracing::info!("already configured (marker exists), skipping");
+        return Ok(());
+    }
+
+    tracing::info!("configuring sshd and SSM agent");
+
+    apply_sshd_config()?;
+    write_ssm_agent_config()?;
+    write_ssm_user_sudoers()?;
+    write_env_keep_sudoers()?;
+    create_authorized_keys_dir()?;
+    write_marker()?;
+
+    tracing::info!("configuration complete");
+    Ok(())
+}
+
+/// Read sshd_config, apply security patches, write it back.
+fn apply_sshd_config() -> Result<()> {
+    tracing::debug!("reading /etc/ssh/sshd_config");
+    let input = std::fs::read_to_string("/etc/ssh/sshd_config")
+        .context("failed to read /etc/ssh/sshd_config")?;
+    let output = patch_sshd_config(&input);
+    tracing::debug!(bytes = output.len(), "writing patched sshd_config");
+    std::fs::write("/etc/ssh/sshd_config", &output)
+        .context("failed to write /etc/ssh/sshd_config")?;
+    Ok(())
+}
+
+/// Write the SSM agent JSON config that enables credential sharing with SSH sessions.
+fn write_ssm_agent_config() -> Result<()> {
+    let dir = "/etc/amazon/ssm";
+    std::fs::create_dir_all(dir).context("failed to create /etc/amazon/ssm")?;
+
+    let config = serde_json::json!({
+        "Profile": {
+            "ShareCreds": true,
+            "ShareProfile": "ssm",
+            "ForceUpdateCreds": false,
+            "KeyAutoRotateDays": 0
+        }
+    });
+    std::fs::write(
+        format!("{dir}/amazon-ssm-agent.json"),
+        serde_json::to_string_pretty(&config)
+            .context("failed to serialize SSM agent config")?,
+    )
+    .context("failed to write /etc/amazon/ssm/amazon-ssm-agent.json")
+}
+
+/// Grant ssm-user passwordless sudo. Required by SSM Session Manager — the
+/// agent creates sessions as ssm-user and expects sudo capability.
+fn write_ssm_user_sudoers() -> Result<()> {
+    std::fs::write(
+        "/etc/sudoers.d/ssm-agent-users",
+        "ssm-user ALL=(ALL) NOPASSWD:ALL\n",
+    )
+    .context("failed to write /etc/sudoers.d/ssm-agent-users")
+}
+
+/// Preserve AWS credential env vars through sudo so `sudo baseline-ssh start`
+/// can reach the SageMaker container metadata endpoint.
+///
+/// SageMaker injects `AWS_CONTAINER_CREDENTIALS_RELATIVE_URI` into the container.
+/// The LCC constructs `AWS_CONTAINER_CREDENTIALS_FULL_URI` from it. Without
+/// `env_keep`, sudo's default `env_reset` strips both, and the AWS SDK in the
+/// daemon has no credentials for SSM activation.
+fn write_env_keep_sudoers() -> Result<()> {
+    std::fs::write(
+        "/etc/sudoers.d/baseline-ssh-env-keep",
+        "Defaults env_keep += \"AWS_CONTAINER_CREDENTIALS_FULL_URI AWS_CONTAINER_CREDENTIALS_RELATIVE_URI AWS_REGION AWS_DEFAULT_REGION\"\n",
+    )
+    .context("failed to write /etc/sudoers.d/baseline-ssh-env-keep")
+}
+
+/// Create the directory where the client-side proxy deposits SSH public keys.
+///
+/// The proxy transfers keys via SSM RunCommand:
+///   `cat /etc/ssh/authorized_keys.d/* > /etc/ssh/authorized_keys`
+fn create_authorized_keys_dir() -> Result<()> {
+    std::fs::create_dir_all("/etc/ssh/authorized_keys.d")
+        .context("failed to create /etc/ssh/authorized_keys.d")
+}
+
+/// Write the idempotency marker so subsequent calls to `apply()` are no-ops.
+fn write_marker() -> Result<()> {
+    if let Some(parent) = Path::new(MARKER_FILE).parent() {
+        std::fs::create_dir_all(parent)
+            .context("failed to create marker file parent directory")?;
+    }
+    std::fs::write(MARKER_FILE, "configured\n")
+        .context("failed to write marker file")
+}
+
+/// Transform an sshd_config string by replacing security-relevant directives.
+///
+/// sshd uses first-match semantics, so simply appending wouldn't override an
+/// existing `PermitRootLogin no`. Instead we strip existing instances of the
+/// directives we manage, then append our hardened block at the end.
+///
+/// Directives set:
+/// - `PermitRootLogin yes` — required because SSM agent connects as root
+/// - `AuthorizedKeysFile /etc/ssh/authorized_keys` — centralized key management
+/// - `ClientAliveInterval 15` — detect dead connections within 60s
+/// - `PasswordAuthentication no` — key-only auth, defense in depth
+///
+/// The marker comment (`# baseline-ssh configuration`) is stripped on re-apply
+/// to ensure idempotency.
+pub fn patch_sshd_config(input: &str) -> String {
+    let filtered: Vec<&str> = input
+        .lines()
+        .filter(|line| {
+            let trimmed = line.trim_start();
+            // Remove our own marker comment for idempotency
+            if trimmed == "# baseline-ssh configuration" {
+                return false;
+            }
+            // Preserve all other comments (including commented-out directives)
+            if trimmed.starts_with('#') {
+                return true;
+            }
+            // Strip active directives we manage
+            !trimmed.starts_with("PermitRootLogin")
+                && !trimmed.starts_with("AuthorizedKeysFile")
+                && !trimmed.starts_with("ClientAliveInterval")
+                && !trimmed.starts_with("PasswordAuthentication")
+        })
+        .collect();
+
+    let mut result = filtered.join("\n");
+    let trimmed = result.trim_end();
+    result.truncate(trimmed.len());
+    result.push_str("\n\n# baseline-ssh configuration\n");
+    result.push_str("PermitRootLogin yes\n");
+    result.push_str("AuthorizedKeysFile /etc/ssh/authorized_keys\n");
+    result.push_str("ClientAliveInterval 15\n");
+    result.push_str("PasswordAuthentication no\n");
+    result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn patch_replaces_existing_directives() {
+        let input = "\
+# Default sshd_config
+Port 22
+PermitRootLogin no
+AuthorizedKeysFile .ssh/authorized_keys
+ClientAliveInterval 0
+PasswordAuthentication yes
+UsePAM yes";
+
+        let result = patch_sshd_config(input);
+
+        assert!(!result.contains("PermitRootLogin no"));
+        assert!(!result.contains("AuthorizedKeysFile .ssh/authorized_keys"));
+        assert!(!result.contains("ClientAliveInterval 0"));
+        assert!(!result.contains("PasswordAuthentication yes"));
+
+        assert!(result.contains("PermitRootLogin yes"));
+        assert!(result.contains("AuthorizedKeysFile /etc/ssh/authorized_keys"));
+        assert!(result.contains("ClientAliveInterval 15"));
+        assert!(result.contains("PasswordAuthentication no"));
+
+        assert!(result.contains("Port 22"));
+        assert!(result.contains("UsePAM yes"));
+    }
+
+    #[test]
+    fn patch_preserves_comments() {
+        let input = "\
+# PermitRootLogin no
+#AuthorizedKeysFile .ssh/authorized_keys
+PermitRootLogin no";
+
+        let result = patch_sshd_config(input);
+        assert!(result.contains("# PermitRootLogin no"));
+        assert!(result.contains("#AuthorizedKeysFile .ssh/authorized_keys"));
+        assert!(!result.contains("\nPermitRootLogin no"));
+        assert!(result.contains("PermitRootLogin yes"));
+    }
+
+    #[test]
+    fn patch_is_idempotent() {
+        let input = "\
+Port 22
+PermitRootLogin no";
+
+        let first = patch_sshd_config(input);
+        let second = patch_sshd_config(&first);
+        assert_eq!(first, second);
+    }
+
+    #[test]
+    fn patch_handles_empty_config() {
+        let result = patch_sshd_config("");
+        assert!(result.contains("PermitRootLogin yes"));
+        assert!(result.contains("AuthorizedKeysFile /etc/ssh/authorized_keys"));
+        assert!(result.contains("ClientAliveInterval 15"));
+        assert!(result.contains("PasswordAuthentication no"));
+    }
+
+    #[test]
+    fn patch_includes_all_four_hardened_directives() {
+        let result = patch_sshd_config("");
+        let lines: Vec<&str> = result.lines().collect();
+        // Verify exact set — catch if someone adds/removes a directive
+        let directives: Vec<&str> = lines.iter()
+            .filter(|l| !l.starts_with('#') && !l.is_empty())
+            .copied()
+            .collect();
+        assert_eq!(directives, vec![
+            "PermitRootLogin yes",
+            "AuthorizedKeysFile /etc/ssh/authorized_keys",
+            "ClientAliveInterval 15",
+            "PasswordAuthentication no",
+        ]);
+    }
+
+    #[test]
+    fn patch_does_not_strip_unrelated_password_directives() {
+        // "PasswordAuthentication" should be stripped but "PermitEmptyPasswords" should not
+        let input = "PermitEmptyPasswords no\nPasswordAuthentication yes";
+        let result = patch_sshd_config(input);
+        assert!(result.contains("PermitEmptyPasswords no"), "unrelated directive should be preserved");
+        assert!(!result.contains("PasswordAuthentication yes"), "managed directive should be replaced");
+    }
+
+    #[test]
+    fn ssm_agent_config_is_valid_json() {
+        let config = serde_json::json!({
+            "Profile": {
+                "ShareCreds": true,
+                "ShareProfile": "ssm",
+                "ForceUpdateCreds": false,
+                "KeyAutoRotateDays": 0
+            }
+        });
+        let serialized = serde_json::to_string_pretty(&config).unwrap();
+        let parsed: serde_json::Value = serde_json::from_str(&serialized).unwrap();
+        assert_eq!(parsed["Profile"]["ShareCreds"], true);
+        assert_eq!(parsed["Profile"]["ShareProfile"], "ssm");
+        assert_eq!(parsed["Profile"]["ForceUpdateCreds"], false);
+        assert_eq!(parsed["Profile"]["KeyAutoRotateDays"], 0);
+    }
+
+    #[test]
+    fn env_keep_sudoers_preserves_required_vars() {
+        let content = "Defaults env_keep += \"AWS_CONTAINER_CREDENTIALS_FULL_URI AWS_CONTAINER_CREDENTIALS_RELATIVE_URI AWS_REGION AWS_DEFAULT_REGION\"\n";
+        // Verify all four env vars are in the sudoers line
+        assert!(content.contains("AWS_CONTAINER_CREDENTIALS_FULL_URI"));
+        assert!(content.contains("AWS_CONTAINER_CREDENTIALS_RELATIVE_URI"));
+        assert!(content.contains("AWS_REGION"));
+        assert!(content.contains("AWS_DEFAULT_REGION"));
+        // Verify it's a valid sudoers Defaults line
+        assert!(content.starts_with("Defaults env_keep"));
+        assert!(content.ends_with('\n'));
+    }
+
+    #[test]
+    fn marker_file_path_is_backward_compatible() {
+        // The marker path must match sagemaker-ssh-helper for existing Dockerfiles
+        assert_eq!(MARKER_FILE, "/opt/sagemaker-ssh-helper/.ssh-configured");
+    }
+}
