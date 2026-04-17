@@ -110,7 +110,7 @@ async fn dispatch(cli: Cli) -> Result<()> {
         Commands::Configure => configure::apply(),
         Commands::SetOwner { user_id } => owner::set(owner::OWNER_FILE, &user_id),
         Commands::Start => agent::run_daemon().await,
-        Commands::Stop => agent::stop_all(),
+        Commands::Stop => agent::stop_all().await,
         Commands::Status => agent::health_check(),
         Commands::Wait { action } => match action {
             WaitAction::For { seconds } => wait::block_until_signal(seconds).await,

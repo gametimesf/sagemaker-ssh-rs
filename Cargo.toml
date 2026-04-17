@@ -1,6 +1,6 @@
 [package]
 name = "baseline-ssh"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"
 description = "SSH daemon for AWS SageMaker containers via SSM Session Manager"
 license = "LicenseRef-Proprietary"
@@ -12,6 +12,7 @@ path = "src/main.rs"
 [dependencies]
 anyhow = "1"
 aws-config = "1"
+aws-sdk-sagemaker = "1"
 aws-sdk-ssm = "1"
 aws-sdk-sts = "1"
 clap = { version = "4", features = ["derive"] }

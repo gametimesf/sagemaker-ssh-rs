@@ -169,6 +169,30 @@ dependencies = [
 ]
 
 [[package]]
+name = "aws-sdk-sagemaker"
+version = "1.193.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e833473037d9cb6e90dc51e9813b6699b1d82e04a1ecbd19fc0ad092de73068e"
+dependencies = [
+ "aws-credential-types",
+ "aws-runtime",
+ "aws-smithy-async",
+ "aws-smithy-http",
+ "aws-smithy-json",
+ "aws-smithy-observability",
+ "aws-smithy-runtime",
+ "aws-smithy-runtime-api",
+ "aws-smithy-types",
+ "aws-types",
+ "bytes",
+ "fastrand",
+ "http 0.2.12",
+ "http 1.4.0",
+ "regex-lite",
+ "tracing",
+]
+
+[[package]]
 name = "aws-sdk-ssm"
 version = "1.108.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -498,10 +522,11 @@ dependencies = [
 
 [[package]]
 name = "baseline-ssh"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "aws-config",
+ "aws-sdk-sagemaker",
  "aws-sdk-ssm",
  "aws-sdk-sts",
  "clap",

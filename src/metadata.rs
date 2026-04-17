@@ -212,34 +212,43 @@ pub async fn resolve_role_suffix() -> Result<String> {
     ))
 }
 
-/// Try to get the execution role from the SageMaker domain via describe-domain.
+/// Try to get the execution role from the SageMaker domain via DescribeDomain.
+///
+/// Uses the `aws-sdk-sagemaker` crate instead of shelling out to the `aws` CLI.
+/// Shelling out would reintroduce the runtime CLI dependency the Rust rewrite
+/// was meant to eliminate (`aws-cli` is not guaranteed present in every
+/// SageMaker container image, and version drift between the bundled CLI and
+/// the actual API shape is a known source of breakage).
 async fn try_describe_domain(domain_id: &str) -> Option<String> {
-    tracing::debug!(domain_id, "calling aws sagemaker describe-domain");
+    tracing::debug!(domain_id, "calling sagemaker DescribeDomain via SDK");
 
-    let output = tokio::process::Command::new("aws")
-        .args(["sagemaker", "describe-domain", "--domain-id", domain_id])
-        .output()
-        .await
-        .ok()?;
+    let region = crate::aws::detect_region().unwrap_or_else(|| "us-west-2".to_string());
+    let sdk_config = aws_config::defaults(aws_config::BehaviorVersion::latest())
+        .region(aws_config::Region::new(region))
+        .load()
+        .await;
+    let client = aws_sdk_sagemaker::Client::new(&sdk_config);
 
-    if !output.status.success() {
-        tracing::warn!(
-            domain_id,
-            stderr = %String::from_utf8_lossy(&output.stderr).trim(),
-            "describe-domain failed"
-        );
-        return None;
-    }
+    let resp = match client.describe_domain().domain_id(domain_id).send().await {
+        Ok(r) => r,
+        Err(e) => {
+            tracing::warn!(domain_id, error = %e, "DescribeDomain failed");
+            return None;
+        }
+    };
 
-    let resp: serde_json::Value = serde_json::from_slice(&output.stdout).ok()?;
+    // Prefer DefaultUserSettings.ExecutionRole (the role attached to user
+    // profiles), falling back to DefaultSpaceSettings.ExecutionRole if the
+    // domain only defines space defaults.
     let role_arn = resp
-        .get("DefaultUserSettings")
-        .and_then(|s| s.get("ExecutionRole"))
-        .and_then(|v| v.as_str())
-        .or_else(|| resp.get("ExecutionRole").and_then(|v| v.as_str()))?;
+        .default_user_settings()
+        .and_then(|s| s.execution_role())
+        .or_else(|| {
+            resp.default_space_settings()
+                .and_then(|s| s.execution_role())
+        })?;
 
-    let suffix = crate::aws::role_suffix_from_arn(role_arn).ok()?;
-    Some(suffix)
+    crate::aws::role_suffix_from_arn(role_arn).ok()
 }
 
 #[cfg(test)]
