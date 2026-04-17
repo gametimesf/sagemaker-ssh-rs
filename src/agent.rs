@@ -4,8 +4,12 @@
 //! agent registration → foreground agent), handles signals, and ensures
 //! cleanup on all exit paths (success, error, SIGTERM/SIGINT).
 //!
-//! Error-path invariant: if any step fails after sshd starts, sshd is
-//! stopped and the PID lock is released before returning the error.
+//! Error-path invariant: once sshd is started, **all** exit paths run the
+//! outer cleanup (deregister → sshd::stop → pidlock::release). Signal-triggered
+//! exits during SSM activation / registration flow through the same outer
+//! cleanup so any partially created managed instance is deregistered.
+
+use std::time::Duration;
 
 use anyhow::{Context, Result};
 
@@ -14,13 +18,14 @@ use crate::{aws, env, metadata, owner, pidlock, sshd, ssm};
 /// Run the full daemon lifecycle. Blocks until signal or agent exit.
 ///
 /// Sequence:
-/// 1. Acquire PID lock (kill stale daemon if needed)
-/// 2. Read owner identity + resource metadata + region
-/// 3. Save environment to /etc/environment (0600)
-/// 4. Start sshd
-/// 5. Create SSM activation + register agent
-/// 6. Run agent in foreground (blocks)
-/// 7. On exit: kill agent, stop sshd, deregister instance, release lock
+/// 1. Acquire PID lock (flock held until process exit)
+/// 2. Register signal handlers (so SIGTERM during any later async call is caught)
+/// 3. Read owner identity + resource metadata + region
+/// 4. Save environment to /etc/environment (atomic, 0600)
+/// 5. Start sshd
+/// 6. Create SSM activation + register agent (signal-aware)
+/// 7. Run agent in foreground (blocks; signal triggers graceful shutdown)
+/// 8. Cleanup: deregister instance, stop sshd, release pidlock
 pub async fn run_daemon() -> Result<()> {
     tracing::info!("starting baseline-ssh daemon");
 
@@ -31,7 +36,8 @@ pub async fn run_daemon() -> Result<()> {
 
     pidlock::acquire()?;
 
-    // Register signal handlers early so SIGTERM during activation is caught
+    // Register signal handlers early so SIGTERM during SSM activation or
+    // registration is caught by the selects inside run_daemon_inner.
     let mut sigterm = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
     let mut sigint = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())?;
 
@@ -56,46 +62,106 @@ pub async fn run_daemon() -> Result<()> {
     // Save environment before sshd so SSH sessions inherit container env vars
     env::save_environment("/etc/environment")?;
 
-    // Start sshd — from this point, errors must stop sshd in cleanup
+    // Start sshd. From this point onward, cleanup at the bottom of this
+    // function runs on every exit path (success, error, signal).
     sshd::start()?;
 
-    // Create SSM activation + register agent. Clean up sshd on failure.
-    let activation = match ssm::create_activation(&region, &owner, &resource).await {
-        Ok(a) => a,
-        Err(e) => {
-            tracing::error!(error = %e, "SSM activation failed, stopping sshd");
-            sshd::stop();
-            pidlock::release();
-            return Err(e);
-        }
-    };
+    let result = run_daemon_inner(
+        &mut sigterm,
+        &mut sigint,
+        &region,
+        &owner,
+        &resource,
+    )
+    .await;
 
-    if let Err(e) = ssm::register_agent(&activation.code, &activation.id, &region) {
-        tracing::error!(error = %e, "SSM agent registration failed, stopping sshd");
-        sshd::stop();
-        pidlock::release();
-        return Err(e);
-    }
-
-    // Spawn agent in foreground
-    let exit_result = run_agent_foreground(&mut sigterm, &mut sigint).await;
-
-    // Cleanup on all exit paths
+    // Cleanup. `deregister_instance` is a no-op if the registration file is
+    // missing (no managed instance was created), so signal-triggered exits
+    // during activation don't cause spurious SSM calls.
     ssm::deregister_instance(&region).await;
     sshd::stop();
     pidlock::release();
 
     tracing::info!("shutdown complete");
-    exit_result
+    result
+}
+
+/// Inner daemon loop: activation, registration, and foreground agent.
+/// All signal-aware; outer `run_daemon` handles unconditional cleanup.
+async fn run_daemon_inner(
+    sigterm: &mut tokio::signal::unix::Signal,
+    sigint: &mut tokio::signal::unix::Signal,
+    region: &str,
+    owner: &str,
+    resource: &metadata::ResourceMetadata,
+) -> Result<()> {
+    // Create activation. Signal received here leaves no registered instance
+    // (activation without registration = unused entitlement that expires
+    // naturally in 30 days), so outer `deregister_instance` is a no-op.
+    let activation = tokio::select! {
+        biased;
+        _ = sigterm.recv() => {
+            anyhow::bail!("SIGTERM received during SSM activation");
+        }
+        _ = sigint.recv() => {
+            anyhow::bail!("SIGINT received during SSM activation");
+        }
+        r = ssm::create_activation(region, owner, resource) => {
+            r.context("SSM activation failed")?
+        }
+    };
+
+    // Register the SSM agent. `amazon-ssm-agent -register` is a blocking
+    // subprocess, so it runs inside spawn_blocking. If a signal arrives
+    // while the subprocess is mid-flight, we cannot cleanly cancel it; the
+    // safest thing is to wait up to 30s for it to settle so that if a
+    // managed instance _was_ created (the registration file will exist),
+    // outer cleanup can deregister it.
+    let code = activation.code.clone();
+    let id = activation.id.clone();
+    let region_for_reg = region.to_string();
+    let reg_handle = tokio::task::spawn_blocking(move || {
+        ssm::register_agent(&code, &id, &region_for_reg)
+    });
+    tokio::pin!(reg_handle);
+
+    tokio::select! {
+        biased;
+        _ = sigterm.recv() => {
+            tracing::warn!(
+                "SIGTERM during SSM registration; waiting up to 30s for subprocess to settle so outer cleanup can deregister"
+            );
+            let _ = tokio::time::timeout(Duration::from_secs(30), &mut reg_handle).await;
+            anyhow::bail!("SIGTERM received during SSM registration");
+        }
+        _ = sigint.recv() => {
+            tracing::warn!(
+                "SIGINT during SSM registration; waiting up to 30s for subprocess to settle"
+            );
+            let _ = tokio::time::timeout(Duration::from_secs(30), &mut reg_handle).await;
+            anyhow::bail!("SIGINT received during SSM registration");
+        }
+        r = &mut reg_handle => {
+            r.context("SSM registration task panicked")??;
+        }
+    }
+
+    // Foreground agent: blocks until signal or agent exits.
+    run_agent_foreground(sigterm, sigint).await
 }
 
 /// Spawn amazon-ssm-agent and block until it exits or a signal is received.
+///
+/// On signal: send SIGTERM, wait up to 10s for graceful shutdown, escalate
+/// to SIGKILL if the child is still alive. Returning from this function
+/// guarantees the child is no longer running, so outer cleanup
+/// (`deregister_instance`) does not race against the agent's own shutdown.
 async fn run_agent_foreground(
     sigterm: &mut tokio::signal::unix::Signal,
     sigint: &mut tokio::signal::unix::Signal,
 ) -> Result<()> {
     tracing::info!("starting SSM agent (foreground)");
-    let mut child = match std::process::Command::new("amazon-ssm-agent").spawn() {
+    let child = match std::process::Command::new("amazon-ssm-agent").spawn() {
         Ok(c) => c,
         Err(e) => {
             tracing::error!(error = %e, "failed to spawn amazon-ssm-agent");
@@ -103,42 +169,72 @@ async fn run_agent_foreground(
         }
     };
 
-    // Store PID before move — the child handle goes into spawn_blocking
     let child_pid = child.id();
     let child_pid_i32 = i32::try_from(child_pid).context("SSM agent PID exceeds i32::MAX")?;
     tracing::info!(pid = child_pid, "SSM agent started");
 
-    let exit_result = tokio::select! {
-        status = tokio::task::spawn_blocking(move || child.wait()) => {
-            let status = status??;
-            tracing::error!(exit_status = %status, "SSM agent exited unexpectedly");
-            Err(anyhow::anyhow!("SSM agent exited unexpectedly: {status}"))
-        }
-        _ = sigterm.recv() => {
-            tracing::info!("received SIGTERM, shutting down");
-            Ok(())
-        }
-        _ = sigint.recv() => {
-            tracing::info!("received SIGINT, shutting down");
-            Ok(())
-        }
+    // Move `child` into spawn_blocking but retain the JoinHandle so we can
+    // keep waiting on it after the signal-triggered shutdown branch fires.
+    // Without this, cleanup (deregister, sshd::stop, pidlock::release) would
+    // race the SSM agent's own graceful shutdown and potentially run while
+    // the child is still registered.
+    let mut wait_handle = {
+        let mut child = child;
+        tokio::task::spawn_blocking(move || child.wait())
     };
 
-    // Targeted cleanup by PID.
-    // SAFETY: We spawned this PID and are sending a standard signal.
-    // Process may have already exited; ESRCH is expected and harmless.
-    tracing::debug!(pid = child_pid, "sending SIGTERM to SSM agent");
+    let signal_name: &str = tokio::select! {
+        status = &mut wait_handle => {
+            let status = status??;
+            tracing::error!(exit_status = %status, "SSM agent exited unexpectedly");
+            return Err(anyhow::anyhow!("SSM agent exited unexpectedly: {status}"));
+        }
+        _ = sigterm.recv() => "SIGTERM",
+        _ = sigint.recv() => "SIGINT",
+    };
+
+    tracing::info!(signal = signal_name, pid = child_pid, "requesting SSM agent shutdown");
+    // SAFETY: `child_pid_i32` is a PID we spawned moments ago. `kill` with
+    // SIGTERM is a standard, reversible signal; ESRCH (if the child already
+    // exited) is ignored. No UB possible.
     unsafe { libc::kill(child_pid_i32, libc::SIGTERM); }
 
-    exit_result
+    match tokio::time::timeout(Duration::from_secs(10), &mut wait_handle).await {
+        Ok(Ok(Ok(status))) => {
+            tracing::info!(exit_status = %status, "SSM agent exited gracefully");
+        }
+        Ok(Ok(Err(e))) => {
+            tracing::warn!(error = %e, "waiting on SSM agent failed");
+        }
+        Ok(Err(e)) => {
+            tracing::warn!(error = %e, "SSM agent wait task panicked");
+        }
+        Err(_) => {
+            tracing::warn!(
+                pid = child_pid,
+                "SSM agent did not exit within 10s, escalating to SIGKILL"
+            );
+            // SAFETY: SIGKILL is always deliverable and cannot be blocked or
+            // handled; ESRCH is harmless if the child already exited.
+            unsafe { libc::kill(child_pid_i32, libc::SIGKILL); }
+            let _ = tokio::time::timeout(Duration::from_secs(2), wait_handle).await;
+        }
+    }
+
+    Ok(())
 }
 
 /// Stop all managed processes. Called by the external `stop` subcommand.
-pub fn stop_all() -> Result<()> {
+///
+/// Async so that `ssm::deregister_instance` can run. Without it, repeated
+/// stop/start cycles would accumulate orphan managed instances in AWS.
+pub async fn stop_all() -> Result<()> {
     tracing::info!("stopping baseline-ssh");
     let _ = std::process::Command::new("pkill")
         .args(["-x", "amazon-ssm-agent"])
         .status();
+    let region = aws::detect_region().unwrap_or_else(|| "us-west-2".to_string());
+    ssm::deregister_instance(&region).await;
     sshd::stop();
     pidlock::release();
     tracing::info!("stopped");

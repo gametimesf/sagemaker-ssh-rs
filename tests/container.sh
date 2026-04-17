@@ -46,11 +46,23 @@ docker_run_root() {
 
 echo "=== Building baseline-ssh for Linux (musl) ==="
 if [ ! -f "$BINARY" ] || [ "$REPO_ROOT/src" -nt "$BINARY" ]; then
-    docker run --rm -v "$REPO_ROOT":/src -w /src rust:1.87.0-slim-bookworm \
+    # Image version tracks rust-toolchain.toml so edition 2024 etc. are available.
+    docker run --rm -v "$REPO_ROOT":/src -w /src rust:1.94.1-slim-bookworm \
         bash -c "rustup target add x86_64-unknown-linux-musl && \
                  apt-get update && apt-get install -y musl-tools && \
                  cargo build --release --target x86_64-unknown-linux-musl"
 fi
+
+# Mount scenario scripts at /scenarios so complex tests can live in their
+# own files instead of escaped-to-hell inline heredocs.
+docker_run_scenario() {
+    local scenario="$1"
+    shift
+    docker run --rm --user root --entrypoint bash \
+        -v "$BINARY":/usr/local/bin/baseline-ssh \
+        -v "$REPO_ROOT/tests/scenarios":/scenarios:ro \
+        "$IMAGE" "/scenarios/$scenario" "$@"
+}
 
 # ---------- configure ----------
 
@@ -108,6 +120,59 @@ run_test "configure: idempotent (skips on second run)" \
         baseline-ssh configure 2>&1 | grep -q "already configured"
     '
 
+run_test "configure: sshd -t accepts patched sshd_config" \
+    docker_run_root "$IMAGE" -c '
+        apt-get update -qq && apt-get install -y -qq openssh-server >/dev/null 2>&1
+        baseline-ssh configure
+        # sshd -t requires host keys and the privilege-separation directory
+        ssh-keygen -A >/dev/null
+        mkdir -p /run/sshd
+        /usr/sbin/sshd -t
+    '
+
+run_test "configure: sudoers files are mode 0440" \
+    docker_run_root "$IMAGE" -c '
+        apt-get update -qq && apt-get install -y -qq openssh-server sudo >/dev/null 2>&1
+        baseline-ssh configure
+        mode_ssm=$(stat -c "%a" /etc/sudoers.d/ssm-agent-users)
+        mode_env=$(stat -c "%a" /etc/sudoers.d/baseline-ssh-env-keep)
+        test "$mode_ssm" = "440" || { echo "ssm-agent-users mode $mode_ssm, want 440"; exit 1; }
+        test "$mode_env" = "440" || { echo "baseline-ssh-env-keep mode $mode_env, want 440"; exit 1; }
+    '
+
+run_test "configure: visudo -cf accepts installed sudoers" \
+    docker_run_root "$IMAGE" -c '
+        apt-get update -qq && apt-get install -y -qq openssh-server sudo >/dev/null 2>&1
+        baseline-ssh configure
+        visudo -cf /etc/sudoers.d/ssm-agent-users
+        visudo -cf /etc/sudoers.d/baseline-ssh-env-keep
+    '
+
+run_test "configure: rejects malformed sudoers without installing" \
+    docker_run_root "$IMAGE" -c '
+        apt-get update -qq && apt-get install -y -qq openssh-server sudo >/dev/null 2>&1
+        # Pre-populate a target with a known-good canary we can detect
+        mkdir -p /etc/sudoers.d
+        echo "# canary" > /etc/sudoers.d/canary-check
+        # Remove the marker so configure runs a fresh apply, then corrupt the
+        # sudoers helper by stubbing out visudo with a script that always
+        # returns failure. The configure call must fail and NOT touch the
+        # live file.
+        rm -f /opt/sagemaker-ssh-helper/.ssh-configured
+        mv /usr/sbin/visudo /usr/sbin/visudo.real
+        cat > /usr/sbin/visudo << EOF
+#!/bin/sh
+exit 1
+EOF
+        chmod +x /usr/sbin/visudo
+        ! baseline-ssh configure
+        # Restore for the test summary
+        mv /usr/sbin/visudo.real /usr/sbin/visudo
+        # Tempfile must not survive a failed apply
+        ! test -f /etc/sudoers.d/ssm-agent-users.baseline-ssh.tmp
+        ! test -f /etc/sudoers.d/baseline-ssh-env-keep.baseline-ssh.tmp
+    '
+
 # ---------- set-owner ----------
 
 run_test "set-owner: writes owner as sagemaker-user" \
@@ -138,6 +203,21 @@ run_test "env save: permissions are 0600" \
         test -f /etc/environment
         perms=$(stat -c "%a" /etc/environment)
         test "$perms" = "600"
+    '
+
+# Stock Ubuntu /etc/environment pre-exists at 0644. OpenOptions::mode only
+# applies on O_CREAT, so a truncate-write without the atomic-rename path
+# would leave API keys / AWS creds / CodeArtifact tokens world-readable.
+run_test "env save: 0644 target is force-chmod'd to 0600" \
+    docker_run_root "$IMAGE" -c '
+        apt-get update -qq && apt-get install -y -qq openssh-server >/dev/null 2>&1
+        # Simulate stock Ubuntu /etc/environment
+        echo "PRE_EXISTING=yes" > /etc/environment
+        chmod 0644 /etc/environment
+        test "$(stat -c %a /etc/environment)" = "644"
+        baseline-ssh configure
+        timeout 5 baseline-ssh start 2>&1 || true
+        test "$(stat -c %a /etc/environment)" = "600"
     '
 
 run_test "env save: blocks HOME and PWD" \
@@ -184,6 +264,36 @@ run_test "status: reports degraded when services not running" \
     docker_run_root "$IMAGE" -c '
         ! baseline-ssh status
     '
+
+# ---------- stop ----------
+
+# `baseline-ssh stop` must deregister the SSM managed instance; otherwise
+# repeated start/stop cycles accumulate orphan `mi-*` entries in AWS. A real
+# AWS round-trip is not possible in the test container, so we stage a
+# registration file and assert the deregister code path runs. The actual
+# SSM API call fails without credentials, which is logged but is not a
+# test failure.
+run_test "stop: attempts SSM deregistration when registration file exists" \
+    docker_run_root "$IMAGE" -c '
+        apt-get update -qq && apt-get install -y -qq openssh-server sudo >/dev/null 2>&1
+        baseline-ssh configure
+        mkdir -p /var/lib/amazon/ssm
+        echo "{\"ManagedInstanceID\": \"mi-deadbeef00000001\"}" > /var/lib/amazon/ssm/registration
+        OUT=$(AWS_REGION=us-west-2 RUST_LOG=baseline_ssh=debug,info baseline-ssh stop 2>&1 || true)
+        echo "$OUT"
+        echo "$OUT" | grep -q "deregistering SSM managed instance"
+    '
+
+# ---------- signal / lifecycle scenarios (in helper scripts) ----------
+
+run_test "pam_env: values round-trip cleanly into SSH session" \
+    docker_run_scenario pam_env_roundtrip.sh
+
+run_test "start: SIGTERM triggers clean exit + pidlock release" \
+    docker_run_scenario sigterm_during_start.sh
+
+run_test "pidlock: flock contention replaces previous daemon" \
+    docker_run_scenario flock_contention.sh
 
 # ---------- wait ----------
 

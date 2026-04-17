@@ -8,6 +8,8 @@
 //! which transfers SSH public keys via SSM RunCommand and aggregates them
 //! into `/etc/ssh/authorized_keys` (the path set in sshd_config).
 
+use std::io::Write;
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::Path;
 
 use anyhow::{Context, Result};
@@ -75,11 +77,10 @@ fn write_ssm_agent_config() -> Result<()> {
 /// Grant ssm-user passwordless sudo. Required by SSM Session Manager — the
 /// agent creates sessions as ssm-user and expects sudo capability.
 fn write_ssm_user_sudoers() -> Result<()> {
-    std::fs::write(
+    write_sudoers_validated(
         "/etc/sudoers.d/ssm-agent-users",
         "ssm-user ALL=(ALL) NOPASSWD:ALL\n",
     )
-    .context("failed to write /etc/sudoers.d/ssm-agent-users")
 }
 
 /// Preserve AWS credential env vars through sudo so `sudo baseline-ssh start`
@@ -90,11 +91,56 @@ fn write_ssm_user_sudoers() -> Result<()> {
 /// `env_keep`, sudo's default `env_reset` strips both, and the AWS SDK in the
 /// daemon has no credentials for SSM activation.
 fn write_env_keep_sudoers() -> Result<()> {
-    std::fs::write(
+    write_sudoers_validated(
         "/etc/sudoers.d/baseline-ssh-env-keep",
         "Defaults env_keep += \"AWS_CONTAINER_CREDENTIALS_FULL_URI AWS_CONTAINER_CREDENTIALS_RELATIVE_URI AWS_REGION AWS_DEFAULT_REGION\"\n",
     )
-    .context("failed to write /etc/sudoers.d/baseline-ssh-env-keep")
+}
+
+/// Write a sudoers file atomically after validating it with `visudo -cf`.
+///
+/// A malformed sudoers file makes sudo refuse to run, which on SageMaker
+/// containers is unrecoverable without console access. Writing to
+/// `{path}.baseline-ssh.tmp` at mode 0440 (sudo's recommended mode), running
+/// `visudo -cf` against the tempfile, and only renaming into place on success
+/// means a bad configuration never touches the live path.
+fn write_sudoers_validated(path: &str, content: &str) -> Result<()> {
+    let tmp_path = format!("{path}.baseline-ssh.tmp");
+    {
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o440)
+            .open(&tmp_path)
+            .context(format!("failed to open {tmp_path} for writing"))?;
+        file.write_all(content.as_bytes())
+            .context(format!("failed to write {tmp_path}"))?;
+        file.sync_all()
+            .context(format!("failed to fsync {tmp_path}"))?;
+    }
+
+    // Force 0440 even if the tempfile pre-existed (stale from a prior crash);
+    // OpenOptions::mode only applies on create.
+    std::fs::set_permissions(&tmp_path, std::fs::Permissions::from_mode(0o440))
+        .context(format!("failed to chmod 0440 on {tmp_path}"))?;
+
+    let status = std::process::Command::new("visudo")
+        .args(["-cf", &tmp_path])
+        .status()
+        .context(
+            "failed to execute visudo; is the `sudo` package installed?",
+        )?;
+    if !status.success() {
+        let _ = std::fs::remove_file(&tmp_path);
+        anyhow::bail!(
+            "visudo -cf rejected {path} (exit {:?}); refusing to install a malformed sudoers file",
+            status.code(),
+        );
+    }
+
+    std::fs::rename(&tmp_path, path)
+        .context(format!("failed to rename {tmp_path} to {path}"))
 }
 
 /// Create the directory where the client-side proxy deposits SSH public keys.
