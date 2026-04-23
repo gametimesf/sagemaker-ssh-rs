@@ -49,11 +49,16 @@ SageMaker container
 # Configure sshd, SSM agent, and sudoers (no network, no apt)
 sudo baseline-ssh configure
 
-# Set SSH owner identity (idempotent, first-writer-wins on EFS)
+# Set SSH owner identity in the EFS-persisted owner file (optional when
+# --owner is passed to `start`; kept here for non-LCC contexts that need
+# the file populated up front).
 baseline-ssh set-owner "$AWS_IAM_USER_ID"
 
-# Start sshd + SSM agent (blocks until SIGTERM/SIGINT)
-sudo baseline-ssh start
+# Start sshd + SSM agent (blocks until SIGTERM/SIGINT). --owner overrides
+# the owner file; prefer it from the LCC so the daemon doesn't depend on
+# EFS read visibility between the sagemaker-user who writes the file and
+# the root daemon that reads it.
+sudo baseline-ssh start --owner "$AWS_IAM_USER_ID"
 
 # Stop sshd + SSM agent
 sudo baseline-ssh stop
@@ -81,10 +86,16 @@ Replaces the 39-line sagemaker-ssh-helper setup:
 
 ```bash
 sudo baseline-ssh configure
-[ -n "${AWS_IAM_USER_ID:-}" ] && baseline-ssh set-owner "$AWS_IAM_USER_ID"
-sudo baseline-ssh start >> /var/log/baseline-ssh.log 2>&1 &
+sudo baseline-ssh start --owner "$AWS_IAM_USER_ID" > /proc/1/fd/1 2> /proc/1/fd/2 &
 echo "baseline-ssh started (PID: $!)"
 ```
+
+Passing `--owner` directly bypasses the owner file, which otherwise
+couples the daemon to EFS read visibility between the `sagemaker-user`
+who writes the file and the `root` daemon that reads it (an internal ticket).
+Redirecting stdio to PID 1 routes daemon logs through the container's
+existing log pipe (for SageMaker Studio this is CloudWatch
+`/aws/sagemaker/studio/...`) instead of a container-local file.
 
 ## Prerequisites
 

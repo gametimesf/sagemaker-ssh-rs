@@ -36,12 +36,16 @@ pub fn set(path: &str, user_id: &str) -> Result<()> {
     }
 }
 
-/// Read owner identity from file, returning "unknown" if missing.
-pub fn read(path: &str) -> String {
-    std::fs::read_to_string(path)
-        .unwrap_or_else(|_| "unknown".to_string())
-        .trim()
-        .to_string()
+/// Read owner identity from file.
+///
+/// Returns the underlying I/O error if the file cannot be read. Callers must
+/// decide how to handle the error; do NOT fall back to a placeholder — the
+/// SSHOwner tag is the only way the client discovers this instance, and a
+/// placeholder produces zombie registrations that silently break SSH.
+pub fn read(path: &str) -> Result<String> {
+    let raw = std::fs::read_to_string(path)
+        .with_context(|| format!("failed to read owner file {path}"))?;
+    Ok(raw.trim().to_string())
 }
 
 #[cfg(test)]
@@ -85,12 +89,26 @@ mod tests {
         let path_str = path.to_str().unwrap();
 
         std::fs::write(&path, "jacob.beaudin\n").unwrap();
-        assert_eq!(read(path_str), "jacob.beaudin");
+        assert_eq!(read(path_str).unwrap(), "jacob.beaudin");
     }
 
     #[test]
-    fn read_returns_unknown_when_missing() {
-        assert_eq!(read("/nonexistent/path/.sm-ssh-owner"), "unknown");
+    fn read_returns_error_when_missing() {
+        let err = read("/nonexistent/path/.sm-ssh-owner").unwrap_err();
+        assert!(
+            err.to_string().contains("failed to read owner file"),
+            "error should name the file: {err}"
+        );
+    }
+
+    #[test]
+    fn read_returns_empty_string_for_empty_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(".sm-ssh-owner");
+        let path_str = path.to_str().unwrap();
+
+        std::fs::write(&path, "").unwrap();
+        assert_eq!(read(path_str).unwrap(), "");
     }
 
     #[test]

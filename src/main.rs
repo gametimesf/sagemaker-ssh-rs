@@ -51,7 +51,15 @@ enum Commands {
         user_id: String,
     },
     /// Start sshd + SSM agent (blocks until signal)
-    Start,
+    Start {
+        /// SSH owner identity to tag the SSM activation with. Overrides the
+        /// file at `/home/sagemaker-user/.sm-ssh-owner` when set. The LCC
+        /// passes this explicitly so the daemon does not depend on EFS read
+        /// visibility between the sagemaker-user who wrote the file and the
+        /// root daemon that reads it.
+        #[arg(long)]
+        owner: Option<String>,
+    },
     /// Stop sshd + SSM agent
     Stop,
     /// Check daemon health (exit 0 = healthy, exit 1 = degraded)
@@ -109,7 +117,7 @@ async fn dispatch(cli: Cli) -> Result<()> {
     match cli.command {
         Commands::Configure => configure::apply(),
         Commands::SetOwner { user_id } => owner::set(owner::OWNER_FILE, &user_id),
-        Commands::Start => agent::run_daemon().await,
+        Commands::Start { owner } => agent::run_daemon(owner).await,
         Commands::Stop => agent::stop_all().await,
         Commands::Status => agent::health_check(),
         Commands::Wait { action } => match action {

@@ -18,7 +18,12 @@ baseline-ssh configure
 # Launch the daemon in background. It will block inside SSM activation
 # because we have no AWS creds. That is fine; we only need the process
 # to be alive when we send SIGTERM.
-baseline-ssh start >/tmp/start.log 2>&1 &
+#
+# --owner is required — the daemon now resolves the owner before SSM
+# activation (an internal ticket). Without it this test would error at owner
+# resolution and never reach the SSM-activation select! that the
+# SIGTERM path below is exercising.
+baseline-ssh start --owner "test.user" >/tmp/start.log 2>&1 &
 DAEMON_PID=$!
 
 # Give it a moment to acquire the pidlock and start sshd.

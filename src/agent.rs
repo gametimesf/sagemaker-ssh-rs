@@ -17,16 +17,23 @@ use crate::{aws, env, metadata, owner, pidlock, sshd, ssm};
 
 /// Run the full daemon lifecycle. Blocks until signal or agent exit.
 ///
+/// `owner_override` takes precedence over the owner file when non-empty; the
+/// LCC uses this to pass the IAM username explicitly so the daemon is not
+/// coupled to the owner file's cross-session read visibility.
+///
 /// Sequence:
 /// 1. Acquire PID lock (flock held until process exit)
-/// 2. Register signal handlers (so SIGTERM during any later async call is caught)
-/// 3. Read owner identity + resource metadata + region
-/// 4. Save environment to /etc/environment (atomic, 0600)
-/// 5. Start sshd
-/// 6. Create SSM activation + register agent (signal-aware)
-/// 7. Run agent in foreground (blocks; signal triggers graceful shutdown)
-/// 8. Cleanup: deregister instance, stop sshd, release pidlock
-pub async fn run_daemon() -> Result<()> {
+/// 2. Resolve region (used by cleanup even if the scoped body errors)
+/// 3. Scoped body (any early-return flows through the cleanup below):
+///    a. Register signal handlers
+///    b. Read resource metadata
+///    c. Save environment to /etc/environment (atomic, 0600)
+///    d. Start sshd (local-only side effect)
+///    e. Resolve owner — MUST run before any SSM call
+///    f. Create SSM activation + register agent (signal-aware)
+///    g. Run agent in foreground (blocks; signal triggers graceful shutdown)
+/// 4. Cleanup: deregister instance, stop sshd, release pidlock
+pub async fn run_daemon(owner_override: Option<String>) -> Result<()> {
     tracing::info!("starting baseline-ssh daemon");
 
     // Kill any existing SSM agent from a previous run
@@ -36,48 +43,51 @@ pub async fn run_daemon() -> Result<()> {
 
     pidlock::acquire()?;
 
-    // Register signal handlers early so SIGTERM during SSM activation or
-    // registration is caught by the selects inside run_daemon_inner.
-    let mut sigterm = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
-    let mut sigint = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())?;
-
-    // Gather context
-    let owner = owner::read(owner::OWNER_FILE);
-    tracing::info!(owner = %owner, "resolved instance owner");
-
-    let resource = metadata::detect();
-    tracing::info!(
-        resource_name = %resource.resource_name,
-        resource_arn = %resource.resource_arn,
-        "detected SageMaker resource"
-    );
-
-    let region = aws::detect_region();
-    if region.is_none() {
+    // Resolve region up front so it's available to cleanup below even if the
+    // scoped body returns early.
+    let region = aws::detect_region().unwrap_or_else(|| {
         tracing::warn!("AWS region not found in environment, falling back to us-west-2");
-    }
-    let region = region.unwrap_or_else(|| "us-west-2".to_string());
+        "us-west-2".to_string()
+    });
     tracing::info!(region = %region, "using AWS region");
 
-    // Save environment before sshd so SSH sessions inherit container env vars
-    env::save_environment("/etc/environment")?;
+    // Everything fallible runs inside this block so `?` early-returns flow
+    // through the unconditional cleanup below. Without the scope, a pre-SSM
+    // error (resolve_owner, env::save_environment, sshd::start) would leave
+    // /var/run/baseline-ssh.pid on disk.
+    let result: Result<()> = async {
+        // Register signal handlers early so SIGTERM during SSM activation or
+        // registration is caught by the selects inside run_daemon_inner.
+        let mut sigterm =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+        let mut sigint =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())?;
 
-    // Start sshd. From this point onward, cleanup at the bottom of this
-    // function runs on every exit path (success, error, signal).
-    sshd::start()?;
+        let resource = metadata::detect();
+        tracing::info!(
+            resource_name = %resource.resource_name,
+            resource_arn = %resource.resource_arn,
+            "detected SageMaker resource"
+        );
 
-    let result = run_daemon_inner(
-        &mut sigterm,
-        &mut sigint,
-        &region,
-        &owner,
-        &resource,
-    )
+        // Save environment before sshd so SSH sessions inherit container env vars
+        env::save_environment("/etc/environment")?;
+
+        // Start sshd (local-only; safe to run before owner resolution).
+        sshd::start()?;
+
+        // Resolve owner AFTER env/sshd (both local-only) but BEFORE any SSM
+        // activation so a missing/empty identity never produces a zombie
+        // managed instance.
+        let owner = resolve_owner(owner_override)?;
+
+        run_daemon_inner(&mut sigterm, &mut sigint, &region, &owner, &resource).await
+    }
     .await;
 
-    // Cleanup. `deregister_instance` is a no-op if the registration file is
-    // missing (no managed instance was created), so signal-triggered exits
-    // during activation don't cause spurious SSM calls.
+    // Unconditional cleanup for every exit path (success, error, signal).
+    // `deregister_instance` is a no-op if no registration file exists, so
+    // pre-SSM errors pay zero cost here.
     ssm::deregister_instance(&region).await;
     sshd::stop();
     pidlock::release();
@@ -277,4 +287,104 @@ fn is_process_running(name: &str) -> bool {
         .status()
         .map(|s| s.success())
         .unwrap_or(false)
+}
+
+/// Resolve the owner identity, preferring the CLI override over the file.
+///
+/// Errors are actionable — they include the path, effective uid, and
+/// resolution source so a crash loop in CloudWatch Logs points straight at
+/// the cause (the historical silent `"unknown"` fallback hid all of this).
+fn resolve_owner(owner_override: Option<String>) -> Result<String> {
+    resolve_owner_at(owner_override, owner::OWNER_FILE)
+}
+
+/// Testable core of `resolve_owner` that accepts the owner-file path. Kept
+/// private; production code always calls the zero-path wrapper above.
+fn resolve_owner_at(owner_override: Option<String>, path: &str) -> Result<String> {
+    if let Some(o) = owner_override
+        && !o.trim().is_empty()
+    {
+        let trimmed = o.trim().to_string();
+        tracing::info!(owner = %trimmed, source = "cli_flag", "resolved instance owner");
+        return Ok(trimmed);
+    }
+
+    // SAFETY: `geteuid` is a syscall wrapper that always succeeds (no errno).
+    let euid = unsafe { libc::geteuid() };
+    let owner = owner::read(path).with_context(|| {
+        format!(
+            "owner resolution failed (source=file, path={path}, euid={euid}); \
+             pass --owner explicitly from the LCC to bypass the file"
+        )
+    })?;
+    let trimmed = owner.trim();
+    if trimmed.is_empty() {
+        anyhow::bail!(
+            "owner file {path} is empty (euid={euid}); pass --owner explicitly from the LCC"
+        );
+    }
+    tracing::info!(owner = %trimmed, source = "file", "resolved instance owner");
+    Ok(trimmed.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolve_owner_prefers_cli_override() {
+        let owner =
+            resolve_owner_at(Some("cli.user".to_string()), "/nonexistent/sandbox/.owner")
+                .unwrap();
+        assert_eq!(owner, "cli.user");
+    }
+
+    #[test]
+    fn resolve_owner_trims_cli_override() {
+        let owner = resolve_owner_at(
+            Some("  padded.user\n".to_string()),
+            "/nonexistent/sandbox/.owner",
+        )
+        .unwrap();
+        assert_eq!(owner, "padded.user");
+    }
+
+    #[test]
+    fn resolve_owner_empty_cli_override_falls_through_to_file() {
+        // Hermetic — point at a path guaranteed not to exist so we always
+        // exercise the file-error branch regardless of the host environment.
+        let err = resolve_owner_at(
+            Some("   ".to_string()),
+            "/nonexistent/sandbox/.sm-ssh-owner",
+        )
+        .unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains("owner resolution failed"),
+            "expected actionable error, got: {msg}"
+        );
+    }
+
+    #[test]
+    fn resolve_owner_reads_file_when_no_override() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(".sm-ssh-owner");
+        std::fs::write(&path, "file.user\n").unwrap();
+
+        let owner = resolve_owner_at(None, path.to_str().unwrap()).unwrap();
+        assert_eq!(owner, "file.user");
+    }
+
+    #[test]
+    fn resolve_owner_rejects_empty_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(".sm-ssh-owner");
+        std::fs::write(&path, "   \n").unwrap();
+
+        let err = resolve_owner_at(None, path.to_str().unwrap()).unwrap_err();
+        assert!(
+            err.to_string().contains("is empty"),
+            "expected empty-file error, got: {err}"
+        );
+    }
 }

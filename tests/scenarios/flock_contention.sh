@@ -60,7 +60,12 @@ echo "holder recorded PID: $RECORDED_HOLDER (bash pid: $HOLDER_BASH_PID)"
 # observe the flock released, acquire it, then fail at SSM activation
 # and exit. The log must show both the contention detection and the
 # SIGTERM send.
-baseline-ssh start >/tmp/daemon.log 2>&1 &
+#
+# --owner is required — the daemon now resolves the owner after
+# env::save and sshd::start but before SSM activation (an internal ticket). Without
+# it this test would error at owner resolution and never log the
+# `resolved instance owner` line we grep for below.
+baseline-ssh start --owner "test.user" >/tmp/daemon.log 2>&1 &
 DAEMON_PID=$!
 
 SAW_CONTENTION=0

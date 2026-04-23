@@ -28,7 +28,13 @@ baseline-ssh configure
 # `baseline-ssh start` will fail at SSM activation (no AWS creds in the test
 # container), but env::save and sshd::start run first. Timeout + ||true so
 # we don't fail the test on the expected SSM failure.
-timeout 10 baseline-ssh start >/tmp/start.log 2>&1 || true
+#
+# --owner bypasses the EFS-backed owner file that isn't present in this
+# test container (an internal ticket). Without it the daemon errors at owner
+# resolution, which still runs AFTER env::save+sshd::start so /etc/environment
+# would still be written — but passing --owner keeps the test deterministic
+# about what it's exercising.
+timeout 10 baseline-ssh start --owner "test.user" >/tmp/start.log 2>&1 || true
 
 # /etc/environment must not contain the old shell-escape artefact.
 if grep -q "'\\\\''" /etc/environment; then
