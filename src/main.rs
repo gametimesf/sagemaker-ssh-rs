@@ -89,12 +89,11 @@ fn main() {
     // Default to info level. Set RUST_LOG=baseline_ssh=debug for verbose output.
     tracing_subscriber::fmt()
         .with_env_filter(
-            tracing_subscriber::EnvFilter::from_default_env()
-                .add_directive(
-                    "baseline_ssh=info"
-                        .parse()
-                        .expect("BUG: invalid tracing directive"),
-                ),
+            tracing_subscriber::EnvFilter::from_default_env().add_directive(
+                "baseline_ssh=info"
+                    .parse()
+                    .expect("BUG: invalid tracing directive"),
+            ),
         )
         .with_target(false)
         .init();

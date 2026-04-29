@@ -12,6 +12,7 @@
 use std::time::Duration;
 
 use anyhow::{Context, Result};
+use aws_config::SdkConfig;
 
 use crate::{aws, env, metadata, owner, pidlock, sshd, ssm};
 
@@ -46,10 +47,20 @@ pub async fn run_daemon(owner_override: Option<String>) -> Result<()> {
     // Resolve region up front so it's available to cleanup below even if the
     // scoped body returns early.
     let region = aws::detect_region().unwrap_or_else(|| {
-        tracing::warn!("AWS region not found in environment, falling back to us-west-2");
-        "us-west-2".to_string()
+        tracing::warn!(
+            default = aws::DEFAULT_REGION,
+            "AWS region not found in environment, falling back to default",
+        );
+        aws::DEFAULT_REGION.to_string()
     });
     tracing::info!(region = %region, "using AWS region");
+
+    // Build the SDK config once and reuse it for every AWS call (SSM
+    // CreateActivation, STS GetCallerIdentity, SageMaker DescribeDomain, SSM
+    // DeregisterManagedInstance). Each call previously rebuilt the credential
+    // provider chain and HTTP client from scratch; sharing one config cuts
+    // that startup work to a single round.
+    let sdk_config = aws::load_sdk_config(&region).await;
 
     // Everything fallible runs inside this block so `?` early-returns flow
     // through the unconditional cleanup below. Without the scope, a pre-SSM
@@ -60,13 +71,12 @@ pub async fn run_daemon(owner_override: Option<String>) -> Result<()> {
         // registration is caught by the selects inside run_daemon_inner.
         let mut sigterm =
             tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
-        let mut sigint =
-            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())?;
+        let mut sigint = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())?;
 
-        let resource = metadata::detect();
+        let probe = metadata::detect();
         tracing::info!(
-            resource_name = %resource.resource_name,
-            resource_arn = %resource.resource_arn,
+            resource_name = %probe.resource.resource_name,
+            resource_arn = %probe.resource.resource_arn,
             "detected SageMaker resource"
         );
 
@@ -81,14 +91,14 @@ pub async fn run_daemon(owner_override: Option<String>) -> Result<()> {
         // managed instance.
         let owner = resolve_owner(owner_override)?;
 
-        run_daemon_inner(&mut sigterm, &mut sigint, &region, &owner, &resource).await
+        run_daemon_inner(&mut sigterm, &mut sigint, &sdk_config, &owner, &probe).await
     }
     .await;
 
     // Unconditional cleanup for every exit path (success, error, signal).
     // `deregister_instance` is a no-op if no registration file exists, so
     // pre-SSM errors pay zero cost here.
-    ssm::deregister_instance(&region).await;
+    ssm::deregister_instance(&sdk_config).await;
     sshd::stop();
     pidlock::release();
 
@@ -101,9 +111,9 @@ pub async fn run_daemon(owner_override: Option<String>) -> Result<()> {
 async fn run_daemon_inner(
     sigterm: &mut tokio::signal::unix::Signal,
     sigint: &mut tokio::signal::unix::Signal,
-    region: &str,
+    sdk_config: &SdkConfig,
     owner: &str,
-    resource: &metadata::ResourceMetadata,
+    probe: &metadata::Probe,
 ) -> Result<()> {
     // Create activation. Signal received here leaves no registered instance
     // (activation without registration = unused entitlement that expires
@@ -116,10 +126,18 @@ async fn run_daemon_inner(
         _ = sigint.recv() => {
             anyhow::bail!("SIGINT received during SSM activation");
         }
-        r = ssm::create_activation(region, owner, resource) => {
+        r = ssm::create_activation(sdk_config, owner, &probe.resource, probe.resource_json.as_ref()) => {
             r.context("SSM activation failed")?
         }
     };
+
+    // Region for the blocking `amazon-ssm-agent -register` subprocess. The
+    // SDK config carries it but the subprocess takes a CLI flag, so we read
+    // it back out of the config rather than threading the &str separately.
+    let region_for_reg = sdk_config
+        .region()
+        .map(|r| r.as_ref().to_string())
+        .unwrap_or_else(|| aws::DEFAULT_REGION.to_string());
 
     // Register the SSM agent. `amazon-ssm-agent -register` is a blocking
     // subprocess, so it runs inside spawn_blocking. If a signal arrives
@@ -129,10 +147,8 @@ async fn run_daemon_inner(
     // outer cleanup can deregister it.
     let code = activation.code.clone();
     let id = activation.id.clone();
-    let region_for_reg = region.to_string();
-    let reg_handle = tokio::task::spawn_blocking(move || {
-        ssm::register_agent(&code, &id, &region_for_reg)
-    });
+    let reg_handle =
+        tokio::task::spawn_blocking(move || ssm::register_agent(&code, &id, &region_for_reg));
     tokio::pin!(reg_handle);
 
     tokio::select! {
@@ -180,7 +196,13 @@ async fn run_agent_foreground(
     };
 
     let child_pid = child.id();
-    let child_pid_i32 = i32::try_from(child_pid).context("SSM agent PID exceeds i32::MAX")?;
+    // Linux's `kernel.pid_max` defaults to ~4 million and never approaches
+    // i32::MAX, so this conversion cannot realistically fail. Keep the
+    // checked variant anyway — a panic from `as i32` truncation if the
+    // kernel ever ships a wider PID type would be far more confusing than
+    // a typed error on a documented impossibility.
+    let child_pid_i32 = i32::try_from(child_pid)
+        .context("SSM agent PID exceeds i32::MAX (kernel pid_max misconfiguration)")?;
     tracing::info!(pid = child_pid, "SSM agent started");
 
     // Move `child` into spawn_blocking but retain the JoinHandle so we can
@@ -203,11 +225,17 @@ async fn run_agent_foreground(
         _ = sigint.recv() => "SIGINT",
     };
 
-    tracing::info!(signal = signal_name, pid = child_pid, "requesting SSM agent shutdown");
+    tracing::info!(
+        signal = signal_name,
+        pid = child_pid,
+        "requesting SSM agent shutdown"
+    );
     // SAFETY: `child_pid_i32` is a PID we spawned moments ago. `kill` with
     // SIGTERM is a standard, reversible signal; ESRCH (if the child already
     // exited) is ignored. No UB possible.
-    unsafe { libc::kill(child_pid_i32, libc::SIGTERM); }
+    unsafe {
+        libc::kill(child_pid_i32, libc::SIGTERM);
+    }
 
     match tokio::time::timeout(Duration::from_secs(10), &mut wait_handle).await {
         Ok(Ok(Ok(status))) => {
@@ -226,7 +254,9 @@ async fn run_agent_foreground(
             );
             // SAFETY: SIGKILL is always deliverable and cannot be blocked or
             // handled; ESRCH is harmless if the child already exited.
-            unsafe { libc::kill(child_pid_i32, libc::SIGKILL); }
+            unsafe {
+                libc::kill(child_pid_i32, libc::SIGKILL);
+            }
             let _ = tokio::time::timeout(Duration::from_secs(2), wait_handle).await;
         }
     }
@@ -243,8 +273,9 @@ pub async fn stop_all() -> Result<()> {
     let _ = std::process::Command::new("pkill")
         .args(["-x", "amazon-ssm-agent"])
         .status();
-    let region = aws::detect_region().unwrap_or_else(|| "us-west-2".to_string());
-    ssm::deregister_instance(&region).await;
+    let region = aws::detect_region().unwrap_or_else(|| aws::DEFAULT_REGION.to_string());
+    let sdk_config = aws::load_sdk_config(&region).await;
+    ssm::deregister_instance(&sdk_config).await;
     sshd::stop();
     pidlock::release();
     tracing::info!("stopped");
@@ -257,16 +288,20 @@ pub fn health_check() -> Result<()> {
     let agent_ok = is_process_running("amazon-ssm-agent");
 
     println!("sshd: {}", if sshd_ok { "running" } else { "stopped" });
-    println!("ssm-agent: {}", if agent_ok { "running" } else { "stopped" });
+    println!(
+        "ssm-agent: {}",
+        if agent_ok { "running" } else { "stopped" }
+    );
 
-    // Print instance ID if registered
-    let registration_path = std::path::Path::new("/var/lib/amazon/ssm/registration");
-    if registration_path.exists()
-        && let Ok(content) = std::fs::read_to_string(registration_path)
-            && let Ok(json) = serde_json::from_str::<serde_json::Value>(&content)
-                && let Some(id) = json.get("ManagedInstanceID").and_then(|v| v.as_str()) {
-                    println!("instance-id: {id}");
-                }
+    // Print instance ID if registered. `read_to_string` returns Err(NotFound)
+    // when the file is missing, so a separate `exists()` would only add a
+    // redundant stat() and a TOCTOU window between the check and the read.
+    if let Ok(content) = std::fs::read_to_string("/var/lib/amazon/ssm/registration")
+        && let Ok(json) = serde_json::from_str::<serde_json::Value>(&content)
+        && let Some(id) = json.get("ManagedInstanceID").and_then(|v| v.as_str())
+    {
+        println!("instance-id: {id}");
+    }
 
     if sshd_ok && agent_ok {
         Ok(())
@@ -298,9 +333,12 @@ fn resolve_owner(owner_override: Option<String>) -> Result<String> {
     resolve_owner_at(owner_override, owner::OWNER_FILE)
 }
 
-/// Testable core of `resolve_owner` that accepts the owner-file path. Kept
-/// private; production code always calls the zero-path wrapper above.
-fn resolve_owner_at(owner_override: Option<String>, path: &str) -> Result<String> {
+/// Testable core of `resolve_owner` that accepts the owner-file path.
+/// Production code always calls the zero-path wrapper above; the
+/// `pub(crate)` visibility exists so the cross-module bridge test in
+/// `ssm::tests` can prove that the value resolved here lands verbatim in
+/// the `SSHOwner` SSM tag.
+pub(crate) fn resolve_owner_at(owner_override: Option<String>, path: &str) -> Result<String> {
     if let Some(o) = owner_override
         && !o.trim().is_empty()
     {
@@ -334,8 +372,7 @@ mod tests {
     #[test]
     fn resolve_owner_prefers_cli_override() {
         let owner =
-            resolve_owner_at(Some("cli.user".to_string()), "/nonexistent/sandbox/.owner")
-                .unwrap();
+            resolve_owner_at(Some("cli.user".to_string()), "/nonexistent/sandbox/.owner").unwrap();
         assert_eq!(owner, "cli.user");
     }
 

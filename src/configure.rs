@@ -68,8 +68,7 @@ fn write_ssm_agent_config() -> Result<()> {
     });
     std::fs::write(
         format!("{dir}/amazon-ssm-agent.json"),
-        serde_json::to_string_pretty(&config)
-            .context("failed to serialize SSM agent config")?,
+        serde_json::to_string_pretty(&config).context("failed to serialize SSM agent config")?,
     )
     .context("failed to write /etc/amazon/ssm/amazon-ssm-agent.json")
 }
@@ -128,9 +127,7 @@ fn write_sudoers_validated(path: &str, content: &str) -> Result<()> {
     let status = std::process::Command::new("visudo")
         .args(["-cf", &tmp_path])
         .status()
-        .context(
-            "failed to execute visudo; is the `sudo` package installed?",
-        )?;
+        .context("failed to execute visudo; is the `sudo` package installed?")?;
     if !status.success() {
         let _ = std::fs::remove_file(&tmp_path);
         anyhow::bail!(
@@ -139,8 +136,7 @@ fn write_sudoers_validated(path: &str, content: &str) -> Result<()> {
         );
     }
 
-    std::fs::rename(&tmp_path, path)
-        .context(format!("failed to rename {tmp_path} to {path}"))
+    std::fs::rename(&tmp_path, path).context(format!("failed to rename {tmp_path} to {path}"))
 }
 
 /// Create the directory where the client-side proxy deposits SSH public keys.
@@ -155,11 +151,9 @@ fn create_authorized_keys_dir() -> Result<()> {
 /// Write the idempotency marker so subsequent calls to `apply()` are no-ops.
 fn write_marker() -> Result<()> {
     if let Some(parent) = Path::new(MARKER_FILE).parent() {
-        std::fs::create_dir_all(parent)
-            .context("failed to create marker file parent directory")?;
+        std::fs::create_dir_all(parent).context("failed to create marker file parent directory")?;
     }
-    std::fs::write(MARKER_FILE, "configured\n")
-        .context("failed to write marker file")
+    std::fs::write(MARKER_FILE, "configured\n").context("failed to write marker file")
 }
 
 /// Transform an sshd_config string by replacing security-relevant directives.
@@ -278,16 +272,20 @@ PermitRootLogin no";
         let result = patch_sshd_config("");
         let lines: Vec<&str> = result.lines().collect();
         // Verify exact set — catch if someone adds/removes a directive
-        let directives: Vec<&str> = lines.iter()
+        let directives: Vec<&str> = lines
+            .iter()
             .filter(|l| !l.starts_with('#') && !l.is_empty())
             .copied()
             .collect();
-        assert_eq!(directives, vec![
-            "PermitRootLogin yes",
-            "AuthorizedKeysFile /etc/ssh/authorized_keys",
-            "ClientAliveInterval 15",
-            "PasswordAuthentication no",
-        ]);
+        assert_eq!(
+            directives,
+            vec![
+                "PermitRootLogin yes",
+                "AuthorizedKeysFile /etc/ssh/authorized_keys",
+                "ClientAliveInterval 15",
+                "PasswordAuthentication no",
+            ]
+        );
     }
 
     #[test]
@@ -295,8 +293,14 @@ PermitRootLogin no";
         // "PasswordAuthentication" should be stripped but "PermitEmptyPasswords" should not
         let input = "PermitEmptyPasswords no\nPasswordAuthentication yes";
         let result = patch_sshd_config(input);
-        assert!(result.contains("PermitEmptyPasswords no"), "unrelated directive should be preserved");
-        assert!(!result.contains("PasswordAuthentication yes"), "managed directive should be replaced");
+        assert!(
+            result.contains("PermitEmptyPasswords no"),
+            "unrelated directive should be preserved"
+        );
+        assert!(
+            !result.contains("PasswordAuthentication yes"),
+            "managed directive should be replaced"
+        );
     }
 
     #[test]
@@ -334,5 +338,87 @@ PermitRootLogin no";
     fn marker_file_path_is_backward_compatible() {
         // The marker path must match sagemaker-ssh-helper for existing Dockerfiles
         assert_eq!(MARKER_FILE, "/opt/sagemaker-ssh-helper/.ssh-configured");
+    }
+
+    // ---------- property tests for patch_sshd_config ----------
+    //
+    // The handwritten cases above pin specific shapes (existing directives,
+    // comments, empty input). These properties guard the contract over an
+    // arbitrary input string drawn from a permissive grammar, so an edge
+    // case the human cases miss can't sneak through.
+
+    /// Helper for proptest: return how many lines in `s` start with
+    /// `directive ` (with the trailing space). Trailing space avoids false
+    /// matches on prefix collisions like `PasswordAuthentication`
+    /// vs. `PermitEmptyPasswords` — `starts_with("Password")` would match
+    /// both. Includes only non-comment lines.
+    #[cfg(test)]
+    fn count_active_directive(haystack: &str, directive: &str) -> usize {
+        haystack
+            .lines()
+            .filter(|line| {
+                let trimmed = line.trim_start();
+                !trimmed.starts_with('#') && trimmed.starts_with(&format!("{directive} "))
+            })
+            .count()
+    }
+
+    proptest::proptest! {
+        /// Idempotent: patching twice equals patching once. Without this
+        /// the marker comment, the four directives, or trailing newlines
+        /// could accumulate on each `apply()` re-entry. Strategy generates
+        /// arbitrary text; UTF-8 surrogates and embedded NULs are excluded
+        /// because real sshd_config files are ASCII.
+        #[test]
+        fn patch_is_idempotent_for_arbitrary_input(s in r"[\PC]{0,500}") {
+            let once = patch_sshd_config(&s);
+            let twice = patch_sshd_config(&once);
+            proptest::prop_assert_eq!(once, twice);
+        }
+
+        /// Each of the four hardened directives appears exactly once after
+        /// patching, regardless of how many times it appeared in the input.
+        /// This is the contract the daemon depends on — sshd uses
+        /// first-match semantics, so two `PermitRootLogin` lines would let
+        /// a stale `no` win over the appended `yes`.
+        #[test]
+        fn patch_emits_each_managed_directive_exactly_once(s in r"[\PC]{0,500}") {
+            let result = patch_sshd_config(&s);
+            for directive in [
+                "PermitRootLogin",
+                "AuthorizedKeysFile",
+                "ClientAliveInterval",
+                "PasswordAuthentication",
+            ] {
+                let count = count_active_directive(&result, directive);
+                proptest::prop_assert_eq!(
+                    count, 1,
+                    "directive {} must appear exactly once, found {} in:\n{}",
+                    directive, count, result,
+                );
+            }
+        }
+
+        /// Unrelated comments are preserved. We construct an input where a
+        /// comment line is randomly placed alongside arbitrary surrounding
+        /// content, and assert the comment survives — sshd_config files
+        /// often contain audit-relevant comments operators rely on.
+        #[test]
+        fn patch_preserves_unrelated_comments(
+            prefix in r"[a-zA-Z0-9 \t]{0,80}",
+            comment in r"[a-zA-Z0-9 ]{1,40}",
+            suffix in r"[a-zA-Z0-9 \t]{0,80}",
+        ) {
+            // Skip if the random comment text would collide with our marker.
+            proptest::prop_assume!(comment.trim() != "baseline-ssh configuration");
+            let comment_line = format!("# {}", comment.trim());
+            let input = format!("{prefix}\n{comment_line}\n{suffix}");
+            let result = patch_sshd_config(&input);
+            proptest::prop_assert!(
+                result.contains(&comment_line),
+                "comment {:?} must be preserved in:\n{}",
+                comment_line, result,
+            );
+        }
     }
 }
