@@ -37,9 +37,13 @@ use crate::{aws, env, metadata, owner, pidlock, sshd, ssm};
 pub async fn run_daemon(owner_override: Option<String>) -> Result<()> {
     tracing::info!("starting baseline-ssh daemon");
 
-    // Kill any existing SSM agent from a previous run
+    // Kill any existing SSM agent from a previous run. Match against the
+    // full command line (`-f`) because Linux truncates `/proc/PID/comm` to
+    // 15 bytes — `amazon-ssm-agent` is 16, so a plain `pkill -x` against
+    // comm would silently never match (and pkill prints a warning saying
+    // exactly that to stderr).
     let _ = std::process::Command::new("pkill")
-        .args(["-x", "amazon-ssm-agent"])
+        .args(["-f", "amazon-ssm-agent"])
         .status();
 
     pidlock::acquire()?;
@@ -270,8 +274,10 @@ async fn run_agent_foreground(
 /// stop/start cycles would accumulate orphan managed instances in AWS.
 pub async fn stop_all() -> Result<()> {
     tracing::info!("stopping baseline-ssh");
+    // See comment at the top of `run_daemon` — `-f` (full command line),
+    // not `-x` (truncated comm), or this never matches the 16-char name.
     let _ = std::process::Command::new("pkill")
-        .args(["-x", "amazon-ssm-agent"])
+        .args(["-f", "amazon-ssm-agent"])
         .status();
     let region = aws::detect_region().unwrap_or_else(|| aws::DEFAULT_REGION.to_string());
     let sdk_config = aws::load_sdk_config(&region).await;
@@ -314,14 +320,32 @@ pub fn health_check() -> Result<()> {
     }
 }
 
-/// Check if a process is running by name using `pgrep -x` (exact match).
+/// Check whether a process named `name` is running.
+///
+/// Linux truncates `/proc/PID/comm` to 15 bytes (`TASK_COMM_LEN - 1`), so a
+/// naive `pgrep -x amazon-ssm-agent` (16 chars) never matches and
+/// `health_check` would always report `ssm-agent: stopped` — silently lying.
+/// For names that fit in `comm` we keep the exact-match against comm; for
+/// longer names we match against the full command line, anchored on a path
+/// boundary so `vim amazon-ssm-agent.log` doesn't false-match.
 fn is_process_running(name: &str) -> bool {
-    std::process::Command::new("pgrep")
-        .args(["-x", name])
-        .stdout(std::process::Stdio::null())
+    // Linux's comm limit is 15 visible bytes; macOS is similar. Use 15 as
+    // the threshold for both since this binary only ships on Linux.
+    const COMM_MAX: usize = 15;
+
+    let mut cmd = std::process::Command::new("pgrep");
+    if name.len() <= COMM_MAX {
+        cmd.args(["-x", name]);
+    } else {
+        // (^|/)<name>($| ) — name appears as the executable basename,
+        // optionally with a path prefix, and either ends the command line
+        // or is followed by an argument-separating space.
+        let pattern = format!("(^|/){name}($| )");
+        cmd.arg("-f").arg(pattern);
+    }
+    cmd.stdout(std::process::Stdio::null())
         .status()
-        .map(|s| s.success())
-        .unwrap_or(false)
+        .is_ok_and(|s| s.success())
 }
 
 /// Resolve the owner identity, preferring the CLI override over the file.
