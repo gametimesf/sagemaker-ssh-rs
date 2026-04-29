@@ -6,6 +6,7 @@
 //! 3. Deregister the managed instance on shutdown (best-effort)
 
 use anyhow::{Context, Result};
+use aws_config::SdkConfig;
 
 use crate::{metadata, tags};
 
@@ -19,51 +20,54 @@ pub struct Activation {
 ///
 /// Requires `ssm:CreateActivation`, `iam:PassRole`, and `sts:GetCallerIdentity`
 /// permissions on the container's execution role.
+///
+/// `sdk_config` is built once at daemon startup and shared with every other AWS
+/// call (deregistration, DescribeDomain) so the credential provider chain and
+/// HTTP client are initialized exactly once per `start` invocation.
 pub async fn create_activation(
-    region: &str,
+    sdk_config: &SdkConfig,
     owner: &str,
     resource_meta: &metadata::ResourceMetadata,
+    resource_json: Option<&metadata::ResourceMetadataJson>,
 ) -> Result<Activation> {
-    let sdk_config = aws_config::defaults(aws_config::BehaviorVersion::latest())
-        .region(aws_config::Region::new(region.to_string()))
-        .load()
-        .await;
-    tracing::debug!(region, "AWS SDK config loaded");
-
-    let ssm_client = aws_sdk_ssm::Client::new(&sdk_config);
-    let sts_client = aws_sdk_sts::Client::new(&sdk_config);
+    let ssm_client = aws_sdk_ssm::Client::new(sdk_config);
+    let sts_client = aws_sdk_sts::Client::new(sdk_config);
 
     // Resolve creator identity from STS
     tracing::debug!("calling sts:GetCallerIdentity");
-    let identity = sts_client
-        .get_caller_identity()
-        .send()
-        .await
-        .context(
-            "failed to get caller identity — are AWS credentials available? \
+    let identity = sts_client.get_caller_identity().send().await.context(
+        "failed to get caller identity — are AWS credentials available? \
              Check that AWS_CONTAINER_CREDENTIALS_FULL_URI is set and the \
-             container metadata endpoint is reachable."
-        )?;
+             container metadata endpoint is reachable.",
+    )?;
     let creator = identity.user_id().unwrap_or("unknown").to_string();
     tracing::debug!(creator = %creator, "resolved creator identity");
 
+    // A clock before the Unix epoch would silently produce `SSHTimestamp="0"`
+    // under `unwrap_or_default()`, which on a SageMaker container means "the
+    // host clock is broken." Better to fail the activation loudly than to
+    // tag the managed instance with a misleading timestamp the proxy will
+    // later use for cleanup decisions.
     let timestamp = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
+        .context("system clock is before the Unix epoch — refusing to mint SSHTimestamp tag")?
         .as_secs()
         .to_string();
 
     // Resolve IAM role suffix for the activation
     tracing::debug!("resolving IAM role suffix for SSM activation");
-    let role_suffix = metadata::resolve_role_suffix()
+    let role_suffix = metadata::resolve_role_suffix(sdk_config, resource_json)
         .await
         .context("failed to determine IAM role for SSM activation")?;
     tracing::info!(role = %role_suffix, "using IAM role for SSM activation");
 
     // Build the 5 discovery/ownership tags
     let ssm_tags = build_ssm_tags(
-        owner, &creator, &timestamp,
-        &resource_meta.resource_name, &resource_meta.resource_arn,
+        owner,
+        &creator,
+        &timestamp,
+        &resource_meta.resource_name,
+        &resource_meta.resource_arn,
     )?;
 
     // Call SSM CreateActivation
@@ -78,7 +82,7 @@ pub async fn create_activation(
 
     let response = request.send().await.context(
         "SSM CreateActivation failed — check that the execution role has \
-         ssm:CreateActivation and iam:PassRole permissions."
+         ssm:CreateActivation and iam:PassRole permissions.",
     )?;
 
     let id = response
@@ -104,14 +108,17 @@ pub fn register_agent(activation_code: &str, activation_id: &str, region: &str) 
     let status = std::process::Command::new("amazon-ssm-agent")
         .args([
             "-register",
-            "-code", activation_code,
-            "-id", activation_id,
-            "-region", region,
+            "-code",
+            activation_code,
+            "-id",
+            activation_id,
+            "-region",
+            region,
             "-y",
         ])
         .status()
         .context(
-            "failed to execute amazon-ssm-agent — is it installed at /usr/bin/amazon-ssm-agent?"
+            "failed to execute amazon-ssm-agent — is it installed at /usr/bin/amazon-ssm-agent?",
         )?;
 
     if !status.success() {
@@ -131,18 +138,21 @@ pub fn register_agent(activation_code: &str, activation_id: &str, region: &str) 
 /// `amazon-ssm-agent -register`) and calls `ssm:DeregisterManagedInstance`.
 /// Failures are logged but not propagated — the proxy's `cleanup` command
 /// handles stale instances if this fails.
-pub async fn deregister_instance(region: &str) {
+///
+/// Reuses the daemon's shared `SdkConfig`. On the success path that's the
+/// same config `create_activation` already used; on a pre-SSM error path
+/// (e.g. `sshd::start` failed) it's still the single config built in
+/// `agent::run_daemon` after region detection.
+pub async fn deregister_instance(sdk_config: &SdkConfig) {
     let registration_path = "/var/lib/amazon/ssm/registration";
     let instance_id = match std::fs::read_to_string(registration_path) {
-        Ok(content) => {
-            serde_json::from_str::<serde_json::Value>(&content)
-                .ok()
-                .and_then(|json| {
-                    json.get("ManagedInstanceID")
-                        .and_then(|v| v.as_str())
-                        .map(String::from)
-                })
-        }
+        Ok(content) => serde_json::from_str::<serde_json::Value>(&content)
+            .ok()
+            .and_then(|json| {
+                json.get("ManagedInstanceID")
+                    .and_then(|v| v.as_str())
+                    .map(String::from)
+            }),
         Err(_) => None,
     };
 
@@ -153,11 +163,7 @@ pub async fn deregister_instance(region: &str) {
 
     tracing::info!(instance_id = %instance_id, "deregistering SSM managed instance");
 
-    let sdk_config = aws_config::defaults(aws_config::BehaviorVersion::latest())
-        .region(aws_config::Region::new(region.to_string()))
-        .load()
-        .await;
-    let ssm_client = aws_sdk_ssm::Client::new(&sdk_config);
+    let ssm_client = aws_sdk_ssm::Client::new(sdk_config);
 
     match ssm_client
         .deregister_managed_instance()
@@ -177,8 +183,10 @@ pub async fn deregister_instance(region: &str) {
 /// Build the 5 SSM tags for instance discovery and ownership tracking.
 ///
 /// These tag keys must match the original sagemaker-ssh-helper tags exactly —
-/// the client-side proxy filters by them.
-fn build_ssm_tags(
+/// the client-side proxy filters by them. `pub(crate)` so the bridge test in
+/// this module's `tests` submodule can verify that the owner string emerging
+/// from `agent::resolve_owner_at` lands verbatim in the `SSHOwner` tag.
+pub(crate) fn build_ssm_tags(
     owner: &str,
     creator: &str,
     timestamp: &str,
@@ -225,9 +233,13 @@ mod tests {
     #[test]
     fn build_ssm_tags_preserves_values() {
         let tags = build_ssm_tags(
-            "jacob.beaudin", "AROA:session", "1713300000",
-            "default", "arn:aws:sagemaker:us-west-2:123:app",
-        ).unwrap();
+            "jacob.beaudin",
+            "AROA:session",
+            "1713300000",
+            "default",
+            "arn:aws:sagemaker:us-west-2:123:app",
+        )
+        .unwrap();
 
         let find_value = |key: &str| -> &str {
             tags.iter()
@@ -239,6 +251,61 @@ mod tests {
         assert_eq!(find_value("SSHOwner"), "jacob.beaudin");
         assert_eq!(find_value("SSHTimestamp"), "1713300000");
         assert_eq!(find_value("SSHResourceName"), "default");
+    }
+
+    /// Bridge test: prove the value resolved by `agent::resolve_owner_at`
+    /// lands verbatim in the `SSHOwner` SSM tag. The `--owner` CLI flag is
+    /// the only signal the client-side proxy uses to discover instances; a
+    /// silent corruption in the resolve→tag path would orphan SSH for that
+    /// user with no obvious symptom. The two unit-level layers
+    /// (`resolve_owner_*` and `build_ssm_tags_preserves_values`) each pass
+    /// in isolation; this test ensures they remain composable.
+    #[test]
+    fn cli_owner_flag_lands_verbatim_in_ssh_owner_tag() {
+        let resolved = crate::agent::resolve_owner_at(
+            Some("alice.example".to_string()),
+            "/nonexistent/.sm-ssh-owner",
+        )
+        .expect("CLI override must short-circuit the file read");
+
+        let tags = build_ssm_tags(&resolved, "creator-arn", "0", "res-name", "res-arn")
+            .expect("tag builder must succeed for valid inputs");
+
+        let owner_tag = tags
+            .iter()
+            .find(|t| t.key() == tags::SSH_OWNER)
+            .expect("SSHOwner tag must be present");
+        assert_eq!(
+            owner_tag.value(),
+            "alice.example",
+            "value resolved from --owner must reach the SSHOwner tag with no transformation",
+        );
+    }
+
+    /// Same bridge, but starting from the file-backed path (no CLI override).
+    /// Catches the case where a future refactor of `resolve_owner_at` mishandles
+    /// trimmed whitespace differently in the file branch than the override branch.
+    #[test]
+    fn owner_file_value_lands_verbatim_in_ssh_owner_tag() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(".sm-ssh-owner");
+        std::fs::write(&path, "  bob.example  \n").unwrap();
+
+        let resolved = crate::agent::resolve_owner_at(None, path.to_str().unwrap())
+            .expect("file-backed resolve must succeed for valid content");
+
+        let tags = build_ssm_tags(&resolved, "creator-arn", "0", "res-name", "res-arn")
+            .expect("tag builder must succeed for valid inputs");
+
+        let owner_tag = tags
+            .iter()
+            .find(|t| t.key() == tags::SSH_OWNER)
+            .expect("SSHOwner tag must be present");
+        assert_eq!(
+            owner_tag.value(),
+            "bob.example",
+            "trimmed file value must reach SSHOwner tag identically to the CLI override path",
+        );
     }
 
     #[test]

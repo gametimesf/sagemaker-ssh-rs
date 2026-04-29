@@ -14,8 +14,18 @@ use anyhow::Context;
 /// Blocklist of env vars to exclude from /etc/environment.
 /// Must match the original sm-save-env exactly.
 const BLOCKLIST: &[&str] = &[
-    "HOME", "USER", "MAIL", "LC_ALL", "LS_COLORS", "LANG",
-    "HOSTNAME", "PWD", "TERM", "SHLVL", "LANGUAGE", "_",
+    "HOME",
+    "USER",
+    "MAIL",
+    "LC_ALL",
+    "LS_COLORS",
+    "LANG",
+    "HOSTNAME",
+    "PWD",
+    "TERM",
+    "SHLVL",
+    "LANGUAGE",
+    "_",
 ];
 
 const BLOCKLIST_PREFIX: &str = "BASH_FUNC_";
@@ -91,8 +101,7 @@ pub fn save_environment(path: &str) -> anyhow::Result<()> {
     std::fs::set_permissions(&tmp_path, std::fs::Permissions::from_mode(0o600))
         .context(format!("failed to chmod 0600 on {tmp_path}"))?;
 
-    std::fs::rename(&tmp_path, path)
-        .context(format!("failed to rename {tmp_path} to {path}"))?;
+    std::fs::rename(&tmp_path, path).context(format!("failed to rename {tmp_path} to {path}"))?;
 
     tracing::info!("saved environment to {path} (mode 0600)");
     Ok(())
@@ -317,7 +326,10 @@ mod tests {
         save_environment(path_str).unwrap();
 
         let content = std::fs::read_to_string(&path).unwrap();
-        assert!(!content.contains("BASH_FUNC_"), "BASH_FUNC_ prefix should be filtered");
+        assert!(
+            !content.contains("BASH_FUNC_"),
+            "BASH_FUNC_ prefix should be filtered"
+        );
 
         unsafe { std::env::remove_var("BASH_FUNC_test%%") };
     }

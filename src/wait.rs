@@ -57,8 +57,7 @@ pub(crate) async fn block_until_signal_at(signal_file: &str, timeout_seconds: u6
                         .args(["-f", "amazon-ssm-agent"])
                         .stdout(std::process::Stdio::null())
                         .status()
-                        .map(|s| s.success())
-                        .unwrap_or(false);
+                        .is_ok_and(|s| s.success());
                     tracing::info!(
                         elapsed,
                         timeout = timeout_seconds,
@@ -86,7 +85,8 @@ pub fn send_stop_signal() -> Result<()> {
 
 /// Signal a running wait loop by creating the signal file at the given path.
 pub(crate) fn send_stop_signal_at(signal_file: &str) -> Result<()> {
-    std::fs::write(signal_file, "").context(format!("failed to write signal file {signal_file}"))?;
+    std::fs::write(signal_file, "")
+        .context(format!("failed to write signal file {signal_file}"))?;
     tracing::info!(signal_file, "stop signal sent");
     Ok(())
 }
@@ -128,8 +128,16 @@ mod tests {
         let elapsed = start.elapsed();
 
         assert!(result.is_ok());
-        assert!(elapsed >= Duration::from_secs(2), "should wait at least 2s, waited {:?}", elapsed);
-        assert!(elapsed < Duration::from_secs(4), "should not wait too long, waited {:?}", elapsed);
+        assert!(
+            elapsed >= Duration::from_secs(2),
+            "should wait at least 2s, waited {:?}",
+            elapsed
+        );
+        assert!(
+            elapsed < Duration::from_secs(4),
+            "should not wait too long, waited {:?}",
+            elapsed
+        );
     }
 
     #[tokio::test]
@@ -149,7 +157,11 @@ mod tests {
         let elapsed = start.elapsed();
 
         assert!(result.is_ok());
-        assert!(elapsed < Duration::from_secs(3), "should detect signal quickly, waited {:?}", elapsed);
+        assert!(
+            elapsed < Duration::from_secs(3),
+            "should detect signal quickly, waited {:?}",
+            elapsed
+        );
     }
 
     #[tokio::test]
@@ -170,6 +182,9 @@ mod tests {
 
     #[test]
     fn signal_file_path_is_in_tmp() {
-        assert!(SIGNAL_FILE.starts_with("/tmp/"), "signal file should be in /tmp");
+        assert!(
+            SIGNAL_FILE.starts_with("/tmp/"),
+            "signal file should be in /tmp"
+        );
     }
 }

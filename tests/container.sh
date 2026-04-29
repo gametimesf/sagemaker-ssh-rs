@@ -295,6 +295,9 @@ run_test "start: SIGTERM triggers clean exit + pidlock release" \
 run_test "pidlock: flock contention replaces previous daemon" \
     docker_run_scenario flock_contention.sh
 
+run_test "start: SDK config built exactly once (shared across AWS calls)" \
+    docker_run_scenario shared_sdk_config.sh
+
 # ---------- wait ----------
 
 run_test "wait: stop signal detected" \

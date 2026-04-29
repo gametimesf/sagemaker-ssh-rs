@@ -27,8 +27,8 @@ pub fn set(path: &str, user_id: &str) -> Result<()> {
             Ok(())
         }
         Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-            let existing = std::fs::read_to_string(path)
-                .context("failed to read existing owner file")?;
+            let existing =
+                std::fs::read_to_string(path).context("failed to read existing owner file")?;
             tracing::info!("owner already set to: {}", existing.trim());
             Ok(())
         }
@@ -132,8 +132,14 @@ mod tests {
 
         // Exactly one user should have been written (no torn writes)
         let content = std::fs::read_to_string(&path).unwrap();
-        assert!(content.starts_with("user-"), "one user should win: {content}");
-        assert!(!content.contains('\n'), "should be single value, no torn writes");
+        assert!(
+            content.starts_with("user-"),
+            "one user should win: {content}"
+        );
+        assert!(
+            !content.contains('\n'),
+            "should be single value, no torn writes"
+        );
     }
 
     #[test]

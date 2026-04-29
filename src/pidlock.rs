@@ -16,7 +16,7 @@
 //! to `SIGKILL` once if it still has not.
 
 use std::fs::{File, OpenOptions};
-use std::io::Write;
+use std::io::{Seek, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
@@ -72,7 +72,9 @@ pub fn acquire_at(pid_file: &str) -> Result<()> {
             // is safe to call unconditionally; if the PID was recycled or is
             // dead, ESRCH is returned and ignored. We never escalate beyond
             // SIGKILL and never run destructive commands against the PID.
-            unsafe { libc::kill(pid, libc::SIGTERM); }
+            unsafe {
+                libc::kill(pid, libc::SIGTERM);
+            }
         } else {
             tracing::warn!(
                 contents = %existing.trim(),
@@ -98,13 +100,13 @@ pub fn acquire_at(pid_file: &str) -> Result<()> {
                 );
                 // SAFETY: see above; SIGKILL is also safe to call on any PID,
                 // with ESRCH if the process has already exited.
-                unsafe { libc::kill(pid, libc::SIGKILL); }
+                unsafe {
+                    libc::kill(pid, libc::SIGKILL);
+                }
                 std::thread::sleep(Duration::from_millis(500));
             }
             if !try_flock(&file) {
-                anyhow::bail!(
-                    "failed to acquire flock on {pid_file} after SIGTERM+SIGKILL",
-                );
+                anyhow::bail!("failed to acquire flock on {pid_file} after SIGTERM+SIGKILL",);
             }
         }
     }
@@ -112,12 +114,10 @@ pub fn acquire_at(pid_file: &str) -> Result<()> {
     // We hold the flock. Overwrite the file with our PID for observability.
     file.set_len(0)
         .context(format!("failed to truncate {pid_file}"))?;
-    use std::io::Seek;
     file.rewind()
         .context(format!("failed to rewind {pid_file}"))?;
     let pid = std::process::id();
-    write!(file, "{pid}")
-        .context(format!("failed to write PID to {pid_file}"))?;
+    write!(file, "{pid}").context(format!("failed to write PID to {pid_file}"))?;
     file.sync_all()
         .context(format!("failed to fsync {pid_file}"))?;
 
