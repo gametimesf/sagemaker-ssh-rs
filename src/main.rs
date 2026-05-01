@@ -129,7 +129,7 @@ async fn dispatch(cli: Cli) -> Result<()> {
             log_to_container_stdout,
         } => {
             if log_to_container_stdout {
-                redirect_stdio_to_container_stdout()?;
+                redirect_stdio_to_container_stdout();
             }
             agent::run_daemon(owner).await
         }
@@ -142,19 +142,39 @@ async fn dispatch(cli: Cli) -> Result<()> {
     }
 }
 
-/// Redirect this process's stdout and stderr to PID 1's stdout.
+/// Best-effort redirect of this process's stdout and stderr to PID 1's stdout.
 ///
 /// SageMaker Studio already ships PID 1's stdout to CloudWatch. Opening the
-/// procfs fd from inside the root daemon avoids relying on an unprivileged
-/// shell redirection before `sudo` has elevated the process.
-fn redirect_stdio_to_container_stdout() -> Result<()> {
-    redirect_fds_to_path(PID1_STDOUT, libc::STDOUT_FILENO, libc::STDERR_FILENO)?;
+/// procfs fd from inside the root daemon works in some container runtimes, but
+/// SageMaker Studio can deny it even after sudo/root elevation. Keep startup
+/// non-fatal: the LCC-launched daemon inherits stdout/stderr that SageMaker
+/// already ships to the LCC CloudWatch stream.
+fn redirect_stdio_to_container_stdout() {
+    redirect_fds_to_container_stdout_or_warn(PID1_STDOUT, libc::STDOUT_FILENO, libc::STDERR_FILENO);
+}
 
-    tracing::info!(
-        target = PID1_STDOUT,
-        "redirected daemon stdout/stderr to container stdout"
-    );
-    Ok(())
+fn redirect_fds_to_container_stdout_or_warn(
+    path: &str,
+    stdout_fd: RawFd,
+    stderr_fd: RawFd,
+) -> bool {
+    match redirect_fds_to_path(path, stdout_fd, stderr_fd) {
+        Ok(()) => {
+            tracing::info!(
+                target = path,
+                "redirected daemon stdout/stderr to container stdout"
+            );
+            true
+        }
+        Err(error) => {
+            tracing::warn!(
+                target = path,
+                error = %error,
+                "failed to redirect daemon stdout/stderr to container stdout; continuing with inherited stdout/stderr"
+            );
+            false
+        }
+    }
 }
 
 fn redirect_fds_to_path(path: &str, stdout_fd: RawFd, stderr_fd: RawFd) -> Result<()> {
@@ -245,5 +265,21 @@ mod tests {
 
         let content = std::fs::read_to_string(target_path).unwrap();
         assert_eq!(content, "stdout line\nstderr line\n");
+    }
+
+    #[test]
+    fn log_redirection_failure_is_non_fatal() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing_target = dir.path().join("missing").join("container.log");
+        let stdout_sink = tempfile::tempfile().unwrap();
+        let stderr_sink = tempfile::tempfile().unwrap();
+
+        let redirected = redirect_fds_to_container_stdout_or_warn(
+            missing_target.to_str().unwrap(),
+            stdout_sink.as_raw_fd(),
+            stderr_sink.as_raw_fd(),
+        );
+
+        assert!(!redirected);
     }
 }

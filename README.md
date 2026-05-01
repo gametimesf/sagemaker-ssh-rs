@@ -94,11 +94,13 @@ echo "baseline-ssh started (PID: $!)"
 Passing `--owner` directly bypasses the owner file, which otherwise
 couples the daemon to EFS read visibility between the `sagemaker-user`
 who writes the file and the `root` daemon that reads it (an internal ticket).
-`--log-to-container-stdout` opens `/proc/1/fd/1` from inside the root
-daemon and duplicates both stdout and stderr there. That routes daemon
-logs through the container's existing log pipe (for SageMaker Studio this
-is CloudWatch `/aws/sagemaker/studio/...`) instead of a container-local
-file, without relying on a pre-sudo shell redirection.
+`--log-to-container-stdout` first tries to open `/proc/1/fd/1` from inside
+the root daemon and duplicate both stdout and stderr there. Some SageMaker
+Studio runtimes deny that procfs open even after sudo/root elevation; when
+that happens the daemon logs a warning and keeps its inherited stdout/stderr.
+For the Studio LCC launch path, that inherited stream is already shipped to
+CloudWatch under `/aws/sagemaker/studio/.../LifecycleConfigOnStart`, so
+daemon logs still avoid the old container-local file.
 
 ## Prerequisites
 
