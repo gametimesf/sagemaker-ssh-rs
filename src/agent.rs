@@ -16,6 +16,23 @@ use aws_config::SdkConfig;
 
 use crate::{aws, env, metadata, owner, pidlock, sshd, ssm};
 
+/// `/proc/PID/comm` for amazon-ssm-agent, as the kernel exposes it.
+///
+/// Linux writes comm from the executable basename and truncates to
+/// `TASK_COMM_LEN - 1` (15 bytes). The agent binary is `amazon-ssm-agent`
+/// (16 bytes), so the kernel-visible value is the 15-byte prefix below.
+/// `pkill -x` against this exact string matches only the agent process
+/// and avoids the substring hazard of `pkill -f amazon-ssm-agent`, which
+/// matched against the full `/proc/PID/cmdline` and would also terminate
+/// any sibling process containing the substring (a `journalctl -u
+/// amazon-ssm-agent` invocation, a tail of an agent log, an editor open
+/// on a related source file).
+///
+/// Future readers: this string is intentionally one byte shorter than
+/// the full agent name. Do not append the trailing `t`. The unit test in
+/// this module pins the invariant so a "fix" fails loudly.
+const AGENT_COMM: &str = "amazon-ssm-agen";
+
 /// Run the full daemon lifecycle. Blocks until signal or agent exit.
 ///
 /// `owner_override` takes precedence over the owner file when non-empty; the
@@ -37,13 +54,12 @@ use crate::{aws, env, metadata, owner, pidlock, sshd, ssm};
 pub async fn run_daemon(owner_override: Option<String>) -> Result<()> {
     tracing::info!("starting baseline-ssh daemon");
 
-    // Kill any existing SSM agent from a previous run. Match against the
-    // full command line (`-f`) because Linux truncates `/proc/PID/comm` to
-    // 15 bytes — `amazon-ssm-agent` is 16, so a plain `pkill -x` against
-    // comm would silently never match (and pkill prints a warning saying
-    // exactly that to stderr).
+    // Clean up an SSM agent left running by a hard-killed previous
+    // daemon. Exact-comm match against the kernel-truncated agent name;
+    // see the `AGENT_COMM` doc for the rationale and the substring
+    // hazard this avoids.
     let _ = std::process::Command::new("pkill")
-        .args(["-f", "amazon-ssm-agent"])
+        .args(["-x", AGENT_COMM])
         .status();
 
     pidlock::acquire()?;
@@ -274,10 +290,11 @@ async fn run_agent_foreground(
 /// stop/start cycles would accumulate orphan managed instances in AWS.
 pub async fn stop_all() -> Result<()> {
     tracing::info!("stopping baseline-ssh");
-    // See comment at the top of `run_daemon` — `-f` (full command line),
-    // not `-x` (truncated comm), or this never matches the 16-char name.
+    // Exact-comm match against the kernel-truncated agent name. See
+    // `AGENT_COMM` for the rationale and the substring hazard this
+    // avoids relative to `pkill -f amazon-ssm-agent`.
     let _ = std::process::Command::new("pkill")
-        .args(["-f", "amazon-ssm-agent"])
+        .args(["-x", AGENT_COMM])
         .status();
     let region = aws::detect_region().unwrap_or_else(|| aws::DEFAULT_REGION.to_string());
     let sdk_config = aws::load_sdk_config(&region).await;
@@ -392,6 +409,21 @@ pub(crate) fn resolve_owner_at(owner_override: Option<String>, path: &str) -> Re
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Pin the kernel's `TASK_COMM_LEN - 1` truncation invariant for the
+    /// agent name. The agent binary is `amazon-ssm-agent` (16 bytes), the
+    /// kernel writes a 15-byte prefix to `/proc/PID/comm`, and our `pkill
+    /// -x` cleanup must match that 15-byte form. A future contributor
+    /// "fixing" `AGENT_COMM` to the full 16-byte name would silently
+    /// break cleanup (no PID's comm could ever equal the 16-byte string),
+    /// and this test fails loudly the moment they try.
+    #[test]
+    fn agent_comm_matches_kernel_truncation() {
+        const FULL_AGENT_NAME: &str = "amazon-ssm-agent";
+        assert_eq!(FULL_AGENT_NAME.len(), 16);
+        assert_eq!(AGENT_COMM.len(), 15);
+        assert_eq!(AGENT_COMM, &FULL_AGENT_NAME[..15]);
+    }
 
     #[test]
     fn resolve_owner_prefers_cli_override() {
