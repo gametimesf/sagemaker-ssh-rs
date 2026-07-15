@@ -1,6 +1,6 @@
 [package]
 name = "baseline-ssh"
-version = "0.3.1"
+version = "0.3.2"
 edition = "2024"
 # File::try_lock in pidlock.rs stabilized in 1.89; edition 2024 alone only needs 1.85.
 rust-version = "1.89"
