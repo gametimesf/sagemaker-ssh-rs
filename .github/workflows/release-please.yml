@@ -1,5 +1,13 @@
 name: Release Please
 
+# Automated semver releases. release-please maintains a Release PR from
+# Conventional Commits on main (fix: patch, feat: minor, feat!: major,
+# softened pre-1.0 by bump-minor-pre-major). Merging that PR tags the
+# release, and the build job below publishes the binary two ways:
+#   1. tar.gz + sha256 on the GitHub Release, for humans and scripts
+#   2. a scratch image at <ecr>/baseline-ssh:<tag>, which the the base image/baseline
+#      image consumes via COPY --from instead of building from source
+
 on:
   push:
     branches: [main]
@@ -7,6 +15,10 @@ on:
 permissions:
   contents: write
   pull-requests: write
+
+env:
+  TARGET: x86_64-unknown-linux-musl
+  ECR_REGISTRY: registry.example.com
 
 jobs:
   release-please:
@@ -21,68 +33,69 @@ jobs:
           manifest-file: .release-please-manifest.json
           config-file: release-please-config.json
 
-  build:
+  build-and-publish:
     needs: release-please
     if: ${{ needs.release-please.outputs.release_created }}
-    strategy:
-      matrix:
-        include:
-          - target: x86_64-unknown-linux-musl
-            os: ubuntu-latest
-            daemon: true
-          - target: aarch64-unknown-linux-musl
-            os: ubuntu-latest
-            daemon: true
-          - target: aarch64-apple-darwin
-            os: macos-latest
-            daemon: false
-          - target: x86_64-apple-darwin
-            os: macos-latest
-            daemon: false
-    runs-on: ${{ matrix.os }}
+    runs-on: ubuntu-latest
     permissions:
-      contents: write
+      contents: write # gh release upload
+      id-token: write # OIDC for the ECR push role
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: ${{ matrix.target }}
 
+      # rustup installs the toolchain, musl target, and components pinned
+      # in rust-toolchain.toml on the first cargo invocation; no separate
+      # toolchain action needed.
       - name: Install musl tools
-        if: contains(matrix.target, 'musl')
         run: sudo apt-get update && sudo apt-get install -y musl-tools
 
-      - name: Install cross
-        if: contains(matrix.target, 'musl')
-        run: cargo install cross --git https://github.com/cross-rs/cross
+      - uses: Swatinem/rust-cache@v2
 
-      - name: Build proxy (native)
-        if: ${{ !contains(matrix.target, 'musl') }}
-        run: cargo build --release --target ${{ matrix.target }} -p baseline-ssh-proxy
+      - name: Test
+        run: cargo test --locked
 
-      - name: Build proxy (cross)
-        if: contains(matrix.target, 'musl')
-        run: cross build --release --target ${{ matrix.target }} -p baseline-ssh-proxy
+      - name: Build release binary
+        run: cargo build --release --locked --target "$TARGET"
 
-      - name: Build daemon (cross)
-        if: ${{ matrix.daemon && contains(matrix.target, 'musl') }}
-        run: cross build --release --target ${{ matrix.target }} -p baseline-ssh
-
-      - name: Package proxy
+      # The rust release-type keeps Cargo.toml in lockstep with the tag,
+      # so this should never fire; it exists to make tag/binary version
+      # drift impossible to ship rather than merely unlikely.
+      - name: Verify binary version matches release tag
+        env:
+          TAG_NAME: ${{ needs.release-please.outputs.tag_name }}
         run: |
-          cd target/${{ matrix.target }}/release
-          tar czf ${{ github.workspace }}/baseline-ssh-proxy-${{ matrix.target }}.tar.gz baseline-ssh-proxy
-
-      - name: Package daemon
-        if: ${{ matrix.daemon }}
-        run: |
-          cd target/${{ matrix.target }}/release
-          tar czf ${{ github.workspace }}/baseline-ssh-${{ matrix.target }}.tar.gz baseline-ssh
+          BIN_VERSION=$("target/$TARGET/release/baseline-ssh" --version | awk '{print $2}')
+          if [ "v$BIN_VERSION" != "$TAG_NAME" ]; then
+            echo "binary reports $BIN_VERSION but release tag is $TAG_NAME"
+            exit 1
+          fi
 
       - name: Upload release assets
         env:
           GH_TOKEN: ${{ github.token }}
+          TAG_NAME: ${{ needs.release-please.outputs.tag_name }}
         run: |
-          for f in *.tar.gz; do
-            gh release upload ${{ needs.release-please.outputs.tag_name }} "$f"
-          done
+          tar czf "baseline-ssh-$TARGET.tar.gz" -C "target/$TARGET/release" baseline-ssh
+          sha256sum "baseline-ssh-$TARGET.tar.gz" > "baseline-ssh-$TARGET.tar.gz.sha256"
+          gh release upload "$TAG_NAME" \
+            "baseline-ssh-$TARGET.tar.gz" \
+            "baseline-ssh-$TARGET.tar.gz.sha256"
+
+      - uses: aws-actions/configure-aws-credentials@v5
+        with:
+          role-to-assume: arn:aws:iam::000000000000:role/example-ecr-push
+          aws-region: us-west-2
+
+      - uses: aws-actions/amazon-ecr-login@v2
+
+      # Scratch image holding only the static binary. Consumers pin the
+      # exact semver tag; no latest tag is pushed on purpose.
+      - name: Push binary image to ECR
+        env:
+          TAG_NAME: ${{ needs.release-please.outputs.tag_name }}
+        run: |
+          printf 'FROM scratch\nCOPY baseline-ssh /baseline-ssh\n' > Dockerfile.release
+          docker build -f Dockerfile.release \
+            -t "$ECR_REGISTRY/baseline-ssh:$TAG_NAME" \
+            "target/$TARGET/release"
+          docker push "$ECR_REGISTRY/baseline-ssh:$TAG_NAME"

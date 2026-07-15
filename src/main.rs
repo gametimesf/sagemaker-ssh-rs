@@ -40,7 +40,11 @@ const PID1_STDOUT: &str = "/proc/1/fd/1";
 
 /// CLI entrypoint. Parsed by clap from command-line arguments.
 #[derive(Parser)]
-#[command(name = "baseline-ssh", about = "SSH daemon for SageMaker containers")]
+#[command(
+    name = "baseline-ssh",
+    version,
+    about = "SSH daemon for SageMaker containers"
+)]
 struct Cli {
     #[command(subcommand)]
     command: Commands,
