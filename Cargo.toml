@@ -2,6 +2,8 @@
 name = "baseline-ssh"
 version = "0.3.0"
 edition = "2024"
+# File::try_lock in pidlock.rs stabilized in 1.89; edition 2024 alone only needs 1.85.
+rust-version = "1.89"
 description = "SSH daemon for AWS SageMaker containers via SSM Session Manager"
 license = "LicenseRef-Proprietary"
 
@@ -16,7 +18,7 @@ aws-sdk-sagemaker = "1"
 aws-sdk-ssm = "1"
 aws-sdk-sts = "1"
 clap = { version = "4", features = ["derive"] }
-libc = "0.2"
+nix = { version = "0.30", features = ["fs", "signal", "user"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 thiserror = "2"

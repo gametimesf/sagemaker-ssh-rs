@@ -13,6 +13,8 @@ use std::time::Duration;
 
 use anyhow::{Context, Result};
 use aws_config::SdkConfig;
+use nix::sys::signal::{Signal, kill};
+use nix::unistd::Pid;
 
 use crate::{aws, env, metadata, owner, pidlock, sshd, ssm};
 
@@ -207,7 +209,7 @@ async fn run_agent_foreground(
     sigint: &mut tokio::signal::unix::Signal,
 ) -> Result<()> {
     tracing::info!("starting SSM agent (foreground)");
-    let child = match std::process::Command::new("amazon-ssm-agent").spawn() {
+    let child = match agent_command().spawn() {
         Ok(c) => c,
         Err(e) => {
             tracing::error!(error = %e, "failed to spawn amazon-ssm-agent");
@@ -218,7 +220,7 @@ async fn run_agent_foreground(
     let child_pid = child.id();
     // Linux's `kernel.pid_max` defaults to ~4 million and never approaches
     // i32::MAX, so this conversion cannot realistically fail. Keep the
-    // checked variant anyway — a panic from `as i32` truncation if the
+    // checked variant anyway; a panic from `as i32` truncation if the
     // kernel ever ships a wider PID type would be far more confusing than
     // a typed error on a documented impossibility.
     let child_pid_i32 = i32::try_from(child_pid)
@@ -250,12 +252,9 @@ async fn run_agent_foreground(
         pid = child_pid,
         "requesting SSM agent shutdown"
     );
-    // SAFETY: `child_pid_i32` is a PID we spawned moments ago. `kill` with
-    // SIGTERM is a standard, reversible signal; ESRCH (if the child already
-    // exited) is ignored. No UB possible.
-    unsafe {
-        libc::kill(child_pid_i32, libc::SIGTERM);
-    }
+    // ESRCH (if the child already exited between the select and this kill)
+    // is ignored; the wait below observes the exit either way.
+    let _ = kill(Pid::from_raw(child_pid_i32), Signal::SIGTERM);
 
     match tokio::time::timeout(Duration::from_secs(10), &mut wait_handle).await {
         Ok(Ok(Ok(status))) => {
@@ -272,16 +271,27 @@ async fn run_agent_foreground(
                 pid = child_pid,
                 "SSM agent did not exit within 10s, escalating to SIGKILL"
             );
-            // SAFETY: SIGKILL is always deliverable and cannot be blocked or
-            // handled; ESRCH is harmless if the child already exited.
-            unsafe {
-                libc::kill(child_pid_i32, libc::SIGKILL);
-            }
+            // ESRCH is harmless if the child exited during the 10s window.
+            let _ = kill(Pid::from_raw(child_pid_i32), Signal::SIGKILL);
             let _ = tokio::time::timeout(Duration::from_secs(2), wait_handle).await;
         }
     }
 
     Ok(())
+}
+
+/// Command for the foreground SSM agent, with `START_SSH=false` pinned in the
+/// child environment. SSM session shells inherit the agent's environment
+/// directly (no pam_env, no /etc/environment pass), and the LCC launches this
+/// daemon with `START_SSH=true`; a session inheriting `true` would re-trigger
+/// any image hook keyed on it, and the re-entered daemon's pidlock acquire
+/// would SIGTERM the live one. The env pin replaces the process-wide
+/// `set_var("START_SSH", "false")` that `save_environment` used to perform,
+/// which is unsafe in edition 2024.
+fn agent_command() -> std::process::Command {
+    let mut cmd = std::process::Command::new("amazon-ssm-agent");
+    cmd.env("START_SSH", "false");
+    cmd
 }
 
 /// Stop all managed processes. Called by the external `stop` subcommand.
@@ -388,8 +398,7 @@ pub(crate) fn resolve_owner_at(owner_override: Option<String>, path: &str) -> Re
         return Ok(trimmed);
     }
 
-    // SAFETY: `geteuid` is a syscall wrapper that always succeeds (no errno).
-    let euid = unsafe { libc::geteuid() };
+    let euid = nix::unistd::geteuid();
     let owner = owner::read(path).with_context(|| {
         format!(
             "owner resolution failed (source=file, path={path}, euid={euid}); \
@@ -423,6 +432,19 @@ mod tests {
         assert_eq!(FULL_AGENT_NAME.len(), 16);
         assert_eq!(AGENT_COMM.len(), 15);
         assert_eq!(AGENT_COMM, &FULL_AGENT_NAME[..15]);
+    }
+
+    /// Pin the re-entry guard: SSM session shells inherit the agent's
+    /// environment verbatim, so the agent child must carry START_SSH=false
+    /// even though the daemon itself was launched with START_SSH=true.
+    #[test]
+    fn agent_command_pins_start_ssh_false() {
+        let cmd = agent_command();
+        let start_ssh = cmd
+            .get_envs()
+            .find(|(k, _)| *k == std::ffi::OsStr::new("START_SSH"))
+            .and_then(|(_, v)| v);
+        assert_eq!(start_ssh, Some(std::ffi::OsStr::new("false")));
     }
 
     #[test]

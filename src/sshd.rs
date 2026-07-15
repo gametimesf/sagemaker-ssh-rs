@@ -11,8 +11,7 @@ use anyhow::{Context, Result};
 /// descriptive error if the `service` binary or sshd is missing.
 pub fn start() -> Result<()> {
     tracing::debug!("starting sshd via 'service ssh start'");
-    let status = std::process::Command::new("service")
-        .args(["ssh", "start"])
+    let status = start_command()
         .status()
         .context("failed to execute 'service ssh start' — is openssh-server installed?")?;
     if !status.success() {
@@ -20,6 +19,18 @@ pub fn start() -> Result<()> {
     }
     tracing::info!("sshd started");
     Ok(())
+}
+
+/// Command that starts sshd, with `START_SSH=false` pinned in the child
+/// environment. PAM populates SSH shells from /etc/environment (which also
+/// carries START_SSH=false), but pinning the inherited env as well preserves
+/// the pre-edition-2024 behavior where the daemon set the variable
+/// process-wide before spawning anything; see `agent_command` in agent.rs
+/// for the re-entry hazard this guards against.
+fn start_command() -> std::process::Command {
+    let mut cmd = std::process::Command::new("service");
+    cmd.args(["ssh", "start"]).env("START_SSH", "false");
+    cmd
 }
 
 /// Stop the OpenSSH server. Best-effort — errors are logged but not propagated.
@@ -31,4 +42,19 @@ pub fn stop() {
     let _ = std::process::Command::new("service")
         .args(["ssh", "stop"])
         .status();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn start_command_pins_start_ssh_false() {
+        let cmd = start_command();
+        let start_ssh = cmd
+            .get_envs()
+            .find(|(k, _)| *k == std::ffi::OsStr::new("START_SSH"))
+            .and_then(|(_, v)| v);
+        assert_eq!(start_ssh, Some(std::ffi::OsStr::new("false")));
+    }
 }

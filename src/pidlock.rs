@@ -17,13 +17,14 @@
 
 use std::fs::{File, OpenOptions};
 use std::io::{Seek, Write};
-use std::os::fd::AsRawFd;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 use std::sync::Mutex;
 use std::time::Duration;
 
 use anyhow::{Context, Result};
+use nix::sys::signal::{Signal, kill};
+use nix::unistd::Pid;
 
 /// Default PID file path.
 pub const PID_FILE: &str = "/var/run/baseline-ssh.pid";
@@ -65,20 +66,17 @@ pub fn acquire_at(pid_file: &str) -> Result<()> {
         // The PID is not used as a liveness check; flock is the source of
         // truth.
         let existing = std::fs::read_to_string(pid_file).unwrap_or_default();
-        let old_pid: Option<i32> = existing.trim().parse().ok();
+        let old_pid = parse_pid_hint(&existing);
         if let Some(pid) = old_pid {
             tracing::warn!(old_pid = pid, "sending SIGTERM to previous daemon");
-            // SAFETY: signal delivery to an arbitrary PID. `kill(pid, SIGTERM)`
-            // is safe to call unconditionally; if the PID was recycled or is
-            // dead, ESRCH is returned and ignored. We never escalate beyond
-            // SIGKILL and never run destructive commands against the PID.
-            unsafe {
-                libc::kill(pid, libc::SIGTERM);
-            }
+            // If the PID was recycled or is dead, kill returns ESRCH, which
+            // is ignored. We never escalate beyond SIGKILL and never run
+            // destructive commands against the PID.
+            let _ = kill(Pid::from_raw(pid), Signal::SIGTERM);
         } else {
             tracing::warn!(
                 contents = %existing.trim(),
-                "previous pidlock holder did not write a parseable PID",
+                "previous pidlock holder did not write a usable PID",
             );
         }
 
@@ -98,11 +96,9 @@ pub fn acquire_at(pid_file: &str) -> Result<()> {
                     old_pid = pid,
                     "previous daemon did not exit in 5s, sending SIGKILL",
                 );
-                // SAFETY: see above; SIGKILL is also safe to call on any PID,
-                // with ESRCH if the process has already exited.
-                unsafe {
-                    libc::kill(pid, libc::SIGKILL);
-                }
+                // ESRCH is ignored here as well: the previous daemon may
+                // have exited between the last flock poll and this kill.
+                let _ = kill(Pid::from_raw(pid), Signal::SIGKILL);
                 std::thread::sleep(Duration::from_millis(500));
             }
             if !try_flock(&file) {
@@ -137,16 +133,27 @@ pub fn release_at(pid_file: &str) {
     tracing::debug!(path = pid_file, "released pidlock");
 }
 
+/// Parse the pidfile contents into a PID that is safe to signal.
+///
+/// Rejects anything below 2: POSIX `kill(0, sig)` signals our own process
+/// group and `kill(-1, sig)` signals every process we can reach, which as
+/// root is the whole container. flock protects lock ownership but not file
+/// contents, so a corrupted or maliciously overwritten pidfile must never
+/// turn the SIGTERM/SIGKILL escalation into a broadcast. PID 1 is excluded
+/// too; this daemon is never the container's init.
+fn parse_pid_hint(contents: &str) -> Option<i32> {
+    contents.trim().parse().ok().filter(|pid| *pid > 1)
+}
+
 /// Non-blocking exclusive flock. Returns true on success, false on contention.
 ///
-/// Errors other than `EWOULDBLOCK` (e.g. `EBADF`) are reported as contention
-/// rather than silently swallowed. The caller's retry loop will surface a
-/// persistent real failure as a later `anyhow::bail!`.
+/// `File::try_lock` issues `flock(LOCK_EX | LOCK_NB)` on Linux, so the lock
+/// interoperates with any other flock holder on the same file. Errors other
+/// than `WouldBlock` (e.g. an unsupported filesystem) are reported as
+/// contention rather than silently swallowed. The caller's retry loop will
+/// surface a persistent real failure as a later `anyhow::bail!`.
 fn try_flock(file: &File) -> bool {
-    // SAFETY: `fd` is valid for the lifetime of `file` because `File` owns the
-    // descriptor. `LOCK_EX | LOCK_NB` is a well-defined flock operation.
-    let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
-    rc == 0
+    file.try_lock().is_ok()
 }
 
 /// Test helper: release any flock held in the global static. Tests that
@@ -172,6 +179,18 @@ mod tests {
     // Serialize tests that touch the global PIDLOCK static. Cargo runs tests
     // in parallel by default, and the static is process-wide.
     static TEST_LOCK: StdMutex<()> = StdMutex::new(());
+
+    /// kill(0) and kill(-1) are process-group and everyone-I-can-signal
+    /// broadcasts; a corrupted pidfile must never produce them.
+    #[test]
+    fn pid_hint_rejects_broadcast_and_init_pids() {
+        assert_eq!(parse_pid_hint("0"), None);
+        assert_eq!(parse_pid_hint("-1"), None);
+        assert_eq!(parse_pid_hint("1"), None);
+        assert_eq!(parse_pid_hint("not-a-number"), None);
+        assert_eq!(parse_pid_hint(""), None);
+        assert_eq!(parse_pid_hint(" 1234\n"), Some(1234));
+    }
 
     #[test]
     fn writes_current_pid() {

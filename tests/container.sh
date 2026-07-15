@@ -298,6 +298,9 @@ run_test "pidlock: flock contention replaces previous daemon" \
 run_test "start: SDK config built exactly once (shared across AWS calls)" \
     docker_run_scenario shared_sdk_config.sh
 
+run_test "start: spawned children inherit START_SSH=false" \
+    docker_run_scenario start_ssh_child_env.sh
+
 # ---------- wait ----------
 
 run_test "wait: stop signal detected" \

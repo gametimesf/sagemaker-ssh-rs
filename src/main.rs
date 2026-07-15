@@ -17,6 +17,10 @@
 //! Set `RUST_LOG=baseline_ssh=debug` for verbose diagnostic output.
 //! All log lines use structured tracing fields for CloudWatch Logs Insights queries.
 
+// All Unix syscalls (kill, flock, dup2, geteuid) go through std or the nix
+// crate's safe wrappers; keep it that way.
+#![forbid(unsafe_code)]
+
 mod agent;
 mod aws;
 mod configure;
@@ -28,8 +32,6 @@ mod sshd;
 mod ssm;
 mod tags;
 mod wait;
-
-use std::os::fd::{AsRawFd, RawFd};
 
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
@@ -150,15 +152,11 @@ async fn dispatch(cli: Cli) -> Result<()> {
 /// non-fatal: the LCC-launched daemon inherits stdout/stderr that SageMaker
 /// already ships to the LCC CloudWatch stream.
 fn redirect_stdio_to_container_stdout() {
-    redirect_fds_to_container_stdout_or_warn(PID1_STDOUT, libc::STDOUT_FILENO, libc::STDERR_FILENO);
+    redirect_stdio_to_path_or_warn(PID1_STDOUT);
 }
 
-fn redirect_fds_to_container_stdout_or_warn(
-    path: &str,
-    stdout_fd: RawFd,
-    stderr_fd: RawFd,
-) -> bool {
-    match redirect_fds_to_path(path, stdout_fd, stderr_fd) {
+fn redirect_stdio_to_path_or_warn(path: &str) -> bool {
+    match redirect_stdio_to_path(path) {
         Ok(()) => {
             tracing::info!(
                 target = path,
@@ -177,26 +175,25 @@ fn redirect_fds_to_container_stdout_or_warn(
     }
 }
 
-fn redirect_fds_to_path(path: &str, stdout_fd: RawFd, stderr_fd: RawFd) -> Result<()> {
-    let target = std::fs::OpenOptions::new()
-        .write(true)
-        .open(path)
-        .with_context(|| format!("failed to open {path} for log redirection"))?;
-
-    redirect_fd(target.as_raw_fd(), stderr_fd, "stderr", path)?;
-    redirect_fd(target.as_raw_fd(), stdout_fd, "stdout", path)?;
+/// dup2 this process's stdout and stderr onto `path`. Stderr first: the
+/// failure warning in `redirect_stdio_to_path_or_warn` is emitted through
+/// tracing, whose fmt subscriber writes to stdout, so redirecting stderr
+/// first means a failed stdout dup2 leaves the warning on the original
+/// stdout stream that the LCC already ships to CloudWatch.
+fn redirect_stdio_to_path(path: &str) -> Result<()> {
+    let target = open_redirect_target(path)?;
+    nix::unistd::dup2_stderr(&target)
+        .with_context(|| format!("failed to redirect stderr to {path}"))?;
+    nix::unistd::dup2_stdout(&target)
+        .with_context(|| format!("failed to redirect stdout to {path}"))?;
     Ok(())
 }
 
-fn redirect_fd(from_fd: RawFd, to_fd: RawFd, name: &str, target: &str) -> Result<()> {
-    // SAFETY: `from_fd` is an open fd from `target`; `to_fd` is a live file
-    // descriptor chosen by the caller. `dup2` atomically replaces `to_fd`.
-    let rc = unsafe { libc::dup2(from_fd, to_fd) };
-    if rc == -1 {
-        return Err(std::io::Error::last_os_error())
-            .with_context(|| format!("failed to redirect {name} to {target}"));
-    }
-    Ok(())
+fn open_redirect_target(path: &str) -> Result<std::fs::File> {
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(path)
+        .with_context(|| format!("failed to open {path} for log redirection"))
 }
 
 #[cfg(test)]
@@ -242,43 +239,64 @@ mod tests {
         }
     }
 
+    /// Child half of `log_redirection_redirects_process_stdio`. A no-op in
+    /// normal test runs; when the parent test re-executes this binary with
+    /// `BASELINE_SSH_REDIRECT_TARGET` set, it runs `redirect_stdio_to_path`
+    /// against that target and writes marker lines through the process-global
+    /// stdout/stderr. Runs in a subprocess because dup2 onto fds 1 and 2
+    /// would clobber the test harness's own output streams in-process.
     #[test]
-    fn log_redirection_duplicates_stdout_and_stderr_to_target_path() {
+    fn redirect_stdio_child_writes_through_redirected_fds() {
+        let Ok(target) = std::env::var("BASELINE_SSH_REDIRECT_TARGET") else {
+            return;
+        };
+        redirect_stdio_to_path(&target).unwrap();
+        println!("redirected-stdout-line");
+        eprintln!("redirected-stderr-line");
+        std::io::stdout().flush().unwrap();
+        std::io::stderr().flush().unwrap();
+    }
+
+    /// End-to-end success path of `redirect_stdio_to_path`: after redirect,
+    /// the child's stdout and stderr writes must land in the target file.
+    #[test]
+    fn log_redirection_redirects_process_stdio() {
         let dir = tempfile::tempdir().unwrap();
         let target_path = dir.path().join("container.log");
         std::fs::write(&target_path, "").unwrap();
 
-        let mut stdout_sink = tempfile::tempfile().unwrap();
-        let mut stderr_sink = tempfile::tempfile().unwrap();
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "tests::redirect_stdio_child_writes_through_redirected_fds",
+                "--exact",
+                "--nocapture",
+            ])
+            .env("BASELINE_SSH_REDIRECT_TARGET", target_path.to_str().unwrap())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .unwrap();
+        assert!(status.success(), "child redirect test failed");
 
-        redirect_fds_to_path(
-            target_path.to_str().unwrap(),
-            stdout_sink.as_raw_fd(),
-            stderr_sink.as_raw_fd(),
-        )
-        .unwrap();
-
-        stdout_sink.write_all(b"stdout line\n").unwrap();
-        stderr_sink.write_all(b"stderr line\n").unwrap();
-        stdout_sink.sync_all().unwrap();
-        stderr_sink.sync_all().unwrap();
-
-        let content = std::fs::read_to_string(target_path).unwrap();
-        assert_eq!(content, "stdout line\nstderr line\n");
+        let content = std::fs::read_to_string(&target_path).unwrap();
+        assert!(
+            content.contains("redirected-stdout-line"),
+            "stdout write missing from target; got:\n{content}"
+        );
+        assert!(
+            content.contains("redirected-stderr-line"),
+            "stderr write missing from target; got:\n{content}"
+        );
     }
 
+    /// A missing target path fails at open, before any dup2 touches the
+    /// real stdout/stderr, and must report false instead of aborting startup.
     #[test]
     fn log_redirection_failure_is_non_fatal() {
         let dir = tempfile::tempdir().unwrap();
         let missing_target = dir.path().join("missing").join("container.log");
-        let stdout_sink = tempfile::tempfile().unwrap();
-        let stderr_sink = tempfile::tempfile().unwrap();
 
-        let redirected = redirect_fds_to_container_stdout_or_warn(
-            missing_target.to_str().unwrap(),
-            stdout_sink.as_raw_fd(),
-            stderr_sink.as_raw_fd(),
-        );
+        let redirected = redirect_stdio_to_path_or_warn(missing_target.to_str().unwrap());
 
         assert!(!redirected);
     }
