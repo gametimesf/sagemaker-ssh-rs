@@ -165,7 +165,18 @@ fn write_marker() -> Result<()> {
 /// Directives set:
 /// - `PermitRootLogin yes` — required because SSM agent connects as root
 /// - `AuthorizedKeysFile /etc/ssh/authorized_keys` — centralized key management
-/// - `ClientAliveInterval 15` — detect dead connections within 60s
+/// - `ClientAliveInterval 15` + `ClientAliveCountMax 8` — probe every 15s, give
+///   up after 8 unanswered probes (120s). These two are a pair and must be read
+///   together: `ClientAliveCountMax` defaults to 3, so setting only the interval
+///   silently yields a 45s tolerance.
+///
+///   120s is chosen to sit *above* the client's own tolerance, which is 90s
+///   (`ServerAliveInterval 30` x `ServerAliveCountMax 3`, set in the client's
+///   `internal/ssh.SSHOptions` and its managed `~/.ssh/config` block). The
+///   client must be the side that decides a connection is dead; if sshd gives
+///   up first, a brief network interruption tears down a session the client
+///   would have recovered. Raising the client's tolerance requires raising
+///   this to stay above it.
 /// - `PasswordAuthentication no` — key-only auth, defense in depth
 ///
 /// The marker comment (`# baseline-ssh configuration`) is stripped on re-apply
@@ -187,6 +198,7 @@ pub fn patch_sshd_config(input: &str) -> String {
             !trimmed.starts_with("PermitRootLogin")
                 && !trimmed.starts_with("AuthorizedKeysFile")
                 && !trimmed.starts_with("ClientAliveInterval")
+                && !trimmed.starts_with("ClientAliveCountMax")
                 && !trimmed.starts_with("PasswordAuthentication")
         })
         .collect();
@@ -198,6 +210,7 @@ pub fn patch_sshd_config(input: &str) -> String {
     result.push_str("PermitRootLogin yes\n");
     result.push_str("AuthorizedKeysFile /etc/ssh/authorized_keys\n");
     result.push_str("ClientAliveInterval 15\n");
+    result.push_str("ClientAliveCountMax 8\n");
     result.push_str("PasswordAuthentication no\n");
     result
 }
@@ -214,6 +227,7 @@ Port 22
 PermitRootLogin no
 AuthorizedKeysFile .ssh/authorized_keys
 ClientAliveInterval 0
+ClientAliveCountMax 1
 PasswordAuthentication yes
 UsePAM yes";
 
@@ -222,11 +236,13 @@ UsePAM yes";
         assert!(!result.contains("PermitRootLogin no"));
         assert!(!result.contains("AuthorizedKeysFile .ssh/authorized_keys"));
         assert!(!result.contains("ClientAliveInterval 0"));
+        assert!(!result.contains("ClientAliveCountMax 1"));
         assert!(!result.contains("PasswordAuthentication yes"));
 
         assert!(result.contains("PermitRootLogin yes"));
         assert!(result.contains("AuthorizedKeysFile /etc/ssh/authorized_keys"));
         assert!(result.contains("ClientAliveInterval 15"));
+        assert!(result.contains("ClientAliveCountMax 8"));
         assert!(result.contains("PasswordAuthentication no"));
 
         assert!(result.contains("Port 22"));
@@ -264,11 +280,12 @@ PermitRootLogin no";
         assert!(result.contains("PermitRootLogin yes"));
         assert!(result.contains("AuthorizedKeysFile /etc/ssh/authorized_keys"));
         assert!(result.contains("ClientAliveInterval 15"));
+        assert!(result.contains("ClientAliveCountMax 8"));
         assert!(result.contains("PasswordAuthentication no"));
     }
 
     #[test]
-    fn patch_includes_all_four_hardened_directives() {
+    fn patch_includes_all_hardened_directives() {
         let result = patch_sshd_config("");
         let lines: Vec<&str> = result.lines().collect();
         // Verify exact set — catch if someone adds/removes a directive
@@ -283,8 +300,47 @@ PermitRootLogin no";
                 "PermitRootLogin yes",
                 "AuthorizedKeysFile /etc/ssh/authorized_keys",
                 "ClientAliveInterval 15",
+                "ClientAliveCountMax 8",
                 "PasswordAuthentication no",
             ]
+        );
+    }
+
+    /// The server's keepalive tolerance must exceed the client's, so the
+    /// client is the side that decides a connection is dead. the client sets
+    /// `ServerAliveInterval 30` x `ServerAliveCountMax 3` = 90s (see
+    /// `internal/ssh.SSHOptions` and `internal/sshconfig`). If sshd gives up
+    /// first, a brief network interruption kills a session the client would
+    /// have recovered — which is exactly the mid-session-drop bug this pair
+    /// of directives was added to fix.
+    ///
+    /// If the client's client tolerance changes, this constant and the emitted
+    /// `ClientAliveCountMax` must move with it.
+    #[test]
+    fn server_keepalive_tolerance_exceeds_client_tolerance() {
+        const CLIENT_TOLERANCE_SECS: u32 = 90;
+
+        let result = patch_sshd_config("");
+
+        let value_of = |directive: &str| -> u32 {
+            result
+                .lines()
+                .find_map(|l| l.strip_prefix(directive))
+                .unwrap_or_else(|| panic!("{directive} not emitted"))
+                .trim()
+                .parse()
+                .unwrap_or_else(|_| panic!("{directive} value is not a number"))
+        };
+
+        let interval = value_of("ClientAliveInterval ");
+        let count_max = value_of("ClientAliveCountMax ");
+        let server_tolerance = interval * count_max;
+
+        assert!(
+            server_tolerance > CLIENT_TOLERANCE_SECS,
+            "server tolerance {server_tolerance}s ({interval} x {count_max}) must exceed \
+             the client's {CLIENT_TOLERANCE_SECS}s, otherwise sshd tears down sessions \
+             the client would have survived",
         );
     }
 
@@ -365,7 +421,7 @@ PermitRootLogin no";
 
     proptest::proptest! {
         /// Idempotent: patching twice equals patching once. Without this
-        /// the marker comment, the four directives, or trailing newlines
+        /// the marker comment, the managed directives, or trailing newlines
         /// could accumulate on each `apply()` re-entry. Strategy generates
         /// arbitrary text; UTF-8 surrogates and embedded NULs are excluded
         /// because real sshd_config files are ASCII.
@@ -376,7 +432,7 @@ PermitRootLogin no";
             proptest::prop_assert_eq!(once, twice);
         }
 
-        /// Each of the four hardened directives appears exactly once after
+        /// Each of the hardened directives appears exactly once after
         /// patching, regardless of how many times it appeared in the input.
         /// This is the contract the daemon depends on — sshd uses
         /// first-match semantics, so two `PermitRootLogin` lines would let
@@ -388,6 +444,7 @@ PermitRootLogin no";
                 "PermitRootLogin",
                 "AuthorizedKeysFile",
                 "ClientAliveInterval",
+                "ClientAliveCountMax",
                 "PasswordAuthentication",
             ] {
                 let count = count_active_directive(&result, directive);
