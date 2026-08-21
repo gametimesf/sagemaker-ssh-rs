@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.3.3](https://github.com/gametimesf/baseline-ssh/compare/v0.3.2...v0.3.3) (2026-08-21)
+
+
+### Bug Fixes
+
+* set ClientAliveCountMax so sshd outlasts the client's keepalive tolerance ([#21](https://github.com/gametimesf/baseline-ssh/issues/21)) ([0b034e8](https://github.com/gametimesf/baseline-ssh/commit/0b034e828f13a4bcae709ce28545cb6cf6ebbf87))
+
 ## [0.3.2](https://github.com/gametimesf/baseline-ssh/compare/v0.3.1...v0.3.2) (2026-07-15)
 
 
