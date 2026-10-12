@@ -5,8 +5,15 @@
 //! 2. Register the SSM agent with the activation credentials
 //! 3. Deregister the managed instance on shutdown (best-effort)
 
+use std::time::Duration;
+
 use anyhow::{Context, Result};
 use aws_config::SdkConfig;
+
+/// Upper bound on the DeregisterManagedInstance call. It runs during
+/// shutdown, where a slow SSM endpoint must not hold up local cleanup past
+/// the container's stop grace period, and during startup recovery.
+pub(crate) const DEREGISTER_TIMEOUT: Duration = Duration::from_secs(8);
 
 use crate::{metadata, tags};
 
@@ -46,8 +53,8 @@ pub async fn create_activation(
     // A clock before the Unix epoch would silently produce `SSHTimestamp="0"`
     // under `unwrap_or_default()`, which on a SageMaker container means "the
     // host clock is broken." Better to fail the activation loudly than to
-    // tag the managed instance with a misleading timestamp the proxy will
-    // later use for cleanup decisions.
+    // tag the managed instance with a misleading timestamp that downstream
+    // tooling may use for cleanup decisions.
     let timestamp = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .context("system clock is before the Unix epoch — refusing to mint SSHTimestamp tag")?
@@ -136,8 +143,11 @@ pub fn register_agent(activation_code: &str, activation_id: &str, region: &str) 
 ///
 /// Reads the instance ID from the SSM registration file (written by
 /// `amazon-ssm-agent -register`) and calls `ssm:DeregisterManagedInstance`.
-/// Failures are logged but not propagated — the proxy's `cleanup` command
-/// handles stale instances if this fails.
+/// Failures are logged but not propagated; a stale managed instance shows up
+/// as `ConnectionLost` and has to be deregistered by hand.
+///
+/// On success the registration file is removed so a later `start` or `stop`
+/// in the same container does not try to deregister the same ID again.
 ///
 /// Reuses the daemon's shared `SdkConfig`. On the success path that's the
 /// same config `create_activation` already used; on a pre-SSM error path
@@ -165,17 +175,24 @@ pub async fn deregister_instance(sdk_config: &SdkConfig) {
 
     let ssm_client = aws_sdk_ssm::Client::new(sdk_config);
 
-    match ssm_client
+    let call = ssm_client
         .deregister_managed_instance()
         .instance_id(&instance_id)
-        .send()
-        .await
-    {
-        Ok(_) => tracing::info!(instance_id = %instance_id, "SSM instance deregistered"),
-        Err(e) => tracing::warn!(
+        .send();
+    match tokio::time::timeout(DEREGISTER_TIMEOUT, call).await {
+        Ok(Ok(_)) => {
+            tracing::info!(instance_id = %instance_id, "SSM instance deregistered");
+            let _ = std::fs::remove_file(registration_path);
+        }
+        Ok(Err(e)) => tracing::warn!(
             instance_id = %instance_id,
             error = %e,
             "SSM deregistration failed (non-fatal)"
+        ),
+        Err(_) => tracing::warn!(
+            instance_id = %instance_id,
+            timeout_secs = DEREGISTER_TIMEOUT.as_secs(),
+            "SSM deregistration timed out (non-fatal)"
         ),
     }
 }
@@ -183,7 +200,7 @@ pub async fn deregister_instance(sdk_config: &SdkConfig) {
 /// Build the 5 SSM tags for instance discovery and ownership tracking.
 ///
 /// These tag keys must match the original sagemaker-ssh-helper tags exactly —
-/// the client-side proxy filters by them. `pub(crate)` so the bridge test in
+/// laptop-side tooling filters by them. `pub(crate)` so the bridge test in
 /// this module's `tests` submodule can verify that the owner string emerging
 /// from `agent::resolve_owner_at` lands verbatim in the `SSHOwner` tag.
 pub(crate) fn build_ssm_tags(
@@ -255,7 +272,7 @@ mod tests {
 
     /// Bridge test: prove the value resolved by `agent::resolve_owner_at`
     /// lands verbatim in the `SSHOwner` SSM tag. The `--owner` CLI flag is
-    /// the only signal the client-side proxy uses to discover instances; a
+    /// the only signal laptop-side tooling has to find the instance; a
     /// silent corruption in the resolve→tag path would orphan SSH for that
     /// user with no obvious symptom. The two unit-level layers
     /// (`resolve_owner_*` and `build_ssm_tags_preserves_values`) each pass

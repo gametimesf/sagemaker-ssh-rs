@@ -6,7 +6,7 @@
 # re-walks the credential provider chain and rebuilds the HTTP client for
 # no benefit.
 #
-# Invariant under test: the optimization from Pass 1 (collapse three
+# Invariant under test: the optimization (collapse three
 # `aws_config::defaults(...).load().await` sites into one `aws::load_sdk_config`)
 # stays collapsed.
 set -euxo pipefail
@@ -14,16 +14,16 @@ set -euxo pipefail
 apt-get update -qq
 apt-get install -y -qq openssh-server sudo >/dev/null
 
-baseline-ssh configure
+sagemaker-ssh configure
 
 # Launch start with no AWS credentials. It will reach SSM activation and
 # fail at sts:GetCallerIdentity. That's fine — by the time we get there
 # `load_sdk_config` has already run once and the marker is in the log.
 #
-# --owner is required (an internal ticket): otherwise the daemon errors at owner
+# --owner is required: otherwise the daemon errors at owner
 # resolution before it ever loads the SDK config, and the test would
 # trivially pass with zero markers instead of the required one.
-RUST_LOG=baseline_ssh=info baseline-ssh start --owner "test.user" >/tmp/start.log 2>&1 &
+RUST_LOG=sagemaker_ssh=info sagemaker-ssh start --owner "test.user" >/tmp/start.log 2>&1 &
 DAEMON_PID=$!
 
 # Wait for the marker to appear, or the daemon to exit. Either is fine —

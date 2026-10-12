@@ -1,24 +1,37 @@
 #!/bin/bash
-# Container integration test for baseline-ssh daemon.
+# Container integration test for the sagemaker-ssh daemon.
 #
-# Builds the daemon for Linux, runs it inside the base image,
-# and verifies all subcommands produce the expected results.
+# Builds the daemon for Linux (musl), runs it inside a small Ubuntu image
+# with a `sagemaker-user` account (tests/Dockerfile), and verifies every
+# subcommand produces the expected results. Each test installs the packages
+# it needs (openssh-server, sudo, ...) so the base image stays minimal.
 #
 # Prerequisites:
-#   - Docker with base image pulled (ECR login)
-#   - Rust musl target (installed by this script)
+#   - Docker
 #
 # Usage:
 #   ./tests/container.sh
 #
-# Set BASELINE_SSH_IMAGE to override the test image (default: the base image:v0.6.0-cpu).
+# Set SAGEMAKER_SSH_IMAGE to test against your own base image instead of
+# building tests/Dockerfile. The image needs apt and a sagemaker-user account.
+#
+# Everything runs as linux/amd64: the daemon is built for x86_64 musl, and on
+# an arm64 host (Apple Silicon) an unpinned builder would get an aarch64
+# musl-gcc and fail at link time. Rosetta/QEMU handles the emulation.
 
 set -euo pipefail
+export DOCKER_DEFAULT_PLATFORM=linux/amd64
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
-IMAGE="${BASELINE_SSH_IMAGE:-registry.example.com/base-image:v0.6.0-cpu}"
-BINARY="$REPO_ROOT/target/x86_64-unknown-linux-musl/release/baseline-ssh"
+if [ -n "${SAGEMAKER_SSH_IMAGE:-}" ]; then
+    IMAGE="$SAGEMAKER_SSH_IMAGE"
+else
+    IMAGE="sagemaker-ssh-test:local"
+    echo "=== Building test image $IMAGE from tests/Dockerfile ==="
+    docker build -q -t "$IMAGE" "$SCRIPT_DIR" >/dev/null
+fi
+BINARY="$REPO_ROOT/target/x86_64-unknown-linux-musl/release/sagemaker-ssh"
 PASS=0
 FAIL=0
 
@@ -36,21 +49,36 @@ run_test() {
     fi
 }
 
+# Inline test scripts run under `bash -ec` so a failing command fails the
+# test instead of letting a later grep pass against partial output. The
+# literal `-c` argument (the one right before the script) becomes `-ec`;
+# everything else, including docker `-e VAR=value` flags, passes through.
+_with_errexit() {
+    local a
+    for a in "$@"; do
+        if [ "$a" = "-c" ]; then printf '%s\0' "-ec"; else printf '%s\0' "$a"; fi
+    done
+}
+
 docker_run() {
-    docker run --rm --entrypoint bash -v "$BINARY":/usr/local/bin/baseline-ssh "$@"
+    local args=()
+    while IFS= read -r -d '' a; do args+=("$a"); done < <(_with_errexit "$@")
+    docker run --rm --entrypoint bash -v "$BINARY":/usr/local/bin/sagemaker-ssh "${args[@]}"
 }
 
 docker_run_root() {
-    docker run --rm --user root --entrypoint bash -v "$BINARY":/usr/local/bin/baseline-ssh "$@"
+    local args=()
+    while IFS= read -r -d '' a; do args+=("$a"); done < <(_with_errexit "$@")
+    docker run --rm --user root --entrypoint bash -v "$BINARY":/usr/local/bin/sagemaker-ssh "${args[@]}"
 }
 
-echo "=== Building baseline-ssh for Linux (musl) ==="
-if [ ! -f "$BINARY" ] || [ "$REPO_ROOT/src" -nt "$BINARY" ]; then
-    # Image version tracks rust-toolchain.toml so edition 2024 etc. are available.
-    docker run --rm -v "$REPO_ROOT":/src -w /src rust:1.94.1-slim-bookworm \
-        bash -c "rustup target add x86_64-unknown-linux-musl && \
-                 apt-get update && apt-get install -y musl-tools && \
-                 cargo build --release --target x86_64-unknown-linux-musl"
+echo "=== Building sagemaker-ssh for Linux (musl) via the canonical Dockerfile ==="
+if [ ! -f "$BINARY" ] || [ -n "$(find "$REPO_ROOT/src" "$REPO_ROOT/Cargo.toml" "$REPO_ROOT/Cargo.lock" "$REPO_ROOT/Dockerfile" -newer "$BINARY" -type f)" ]; then
+    docker build -q --target release -t sagemaker-ssh:test "$REPO_ROOT" >/dev/null
+    mkdir -p "$(dirname "$BINARY")"
+    cid=$(docker create sagemaker-ssh:test /sagemaker-ssh)
+    docker cp "$cid":/sagemaker-ssh "$BINARY"
+    docker rm "$cid" >/dev/null
 fi
 
 # Mount scenario scripts at /scenarios so complex tests can live in their
@@ -59,7 +87,7 @@ docker_run_scenario() {
     local scenario="$1"
     shift
     docker run --rm --user root --entrypoint bash \
-        -v "$BINARY":/usr/local/bin/baseline-ssh \
+        -v "$BINARY":/usr/local/bin/sagemaker-ssh \
         -v "$REPO_ROOT/tests/scenarios":/scenarios:ro \
         "$IMAGE" "/scenarios/$scenario" "$@"
 }
@@ -69,7 +97,7 @@ docker_run_scenario() {
 run_test "configure: writes sshd_config directives" \
     docker_run_root "$IMAGE" -c '
         apt-get update -qq && apt-get install -y -qq openssh-server >/dev/null 2>&1
-        baseline-ssh configure
+        sagemaker-ssh configure
         grep -q "PermitRootLogin yes" /etc/ssh/sshd_config
         grep -q "AuthorizedKeysFile /etc/ssh/authorized_keys" /etc/ssh/sshd_config
         grep -q "ClientAliveInterval 15" /etc/ssh/sshd_config
@@ -79,7 +107,7 @@ run_test "configure: writes sshd_config directives" \
 run_test "configure: writes SSM agent config" \
     docker_run_root "$IMAGE" -c '
         apt-get update -qq && apt-get install -y -qq openssh-server >/dev/null 2>&1
-        baseline-ssh configure
+        sagemaker-ssh configure
         test -f /etc/amazon/ssm/amazon-ssm-agent.json
         grep -q "ShareCreds" /etc/amazon/ssm/amazon-ssm-agent.json
     '
@@ -87,43 +115,43 @@ run_test "configure: writes SSM agent config" \
 run_test "configure: writes ssm-user sudoers" \
     docker_run_root "$IMAGE" -c '
         apt-get update -qq && apt-get install -y -qq openssh-server >/dev/null 2>&1
-        baseline-ssh configure
+        sagemaker-ssh configure
         grep -q "ssm-user ALL=(ALL) NOPASSWD:ALL" /etc/sudoers.d/ssm-agent-users
     '
 
 run_test "configure: writes env_keep sudoers" \
     docker_run_root "$IMAGE" -c '
         apt-get update -qq && apt-get install -y -qq openssh-server >/dev/null 2>&1
-        baseline-ssh configure
-        grep -q "AWS_CONTAINER_CREDENTIALS_FULL_URI" /etc/sudoers.d/baseline-ssh-env-keep
-        grep -q "AWS_REGION" /etc/sudoers.d/baseline-ssh-env-keep
+        sagemaker-ssh configure
+        grep -q "AWS_CONTAINER_CREDENTIALS_FULL_URI" /etc/sudoers.d/sagemaker-ssh-env-keep
+        grep -q "AWS_REGION" /etc/sudoers.d/sagemaker-ssh-env-keep
     '
 
 run_test "configure: creates authorized_keys.d" \
     docker_run_root "$IMAGE" -c '
         apt-get update -qq && apt-get install -y -qq openssh-server >/dev/null 2>&1
-        baseline-ssh configure
+        sagemaker-ssh configure
         test -d /etc/ssh/authorized_keys.d
     '
 
 run_test "configure: writes marker file" \
     docker_run_root "$IMAGE" -c '
         apt-get update -qq && apt-get install -y -qq openssh-server >/dev/null 2>&1
-        baseline-ssh configure
+        sagemaker-ssh configure
         test -f /opt/sagemaker-ssh-helper/.ssh-configured
     '
 
 run_test "configure: idempotent (skips on second run)" \
     docker_run_root "$IMAGE" -c '
         apt-get update -qq && apt-get install -y -qq openssh-server >/dev/null 2>&1
-        baseline-ssh configure
-        baseline-ssh configure 2>&1 | grep -q "already configured"
+        sagemaker-ssh configure
+        sagemaker-ssh configure 2>&1 | grep -q "already configured"
     '
 
 run_test "configure: sshd -t accepts patched sshd_config" \
     docker_run_root "$IMAGE" -c '
         apt-get update -qq && apt-get install -y -qq openssh-server >/dev/null 2>&1
-        baseline-ssh configure
+        sagemaker-ssh configure
         # sshd -t requires host keys and the privilege-separation directory
         ssh-keygen -A >/dev/null
         mkdir -p /run/sshd
@@ -133,19 +161,19 @@ run_test "configure: sshd -t accepts patched sshd_config" \
 run_test "configure: sudoers files are mode 0440" \
     docker_run_root "$IMAGE" -c '
         apt-get update -qq && apt-get install -y -qq openssh-server sudo >/dev/null 2>&1
-        baseline-ssh configure
+        sagemaker-ssh configure
         mode_ssm=$(stat -c "%a" /etc/sudoers.d/ssm-agent-users)
-        mode_env=$(stat -c "%a" /etc/sudoers.d/baseline-ssh-env-keep)
+        mode_env=$(stat -c "%a" /etc/sudoers.d/sagemaker-ssh-env-keep)
         test "$mode_ssm" = "440" || { echo "ssm-agent-users mode $mode_ssm, want 440"; exit 1; }
-        test "$mode_env" = "440" || { echo "baseline-ssh-env-keep mode $mode_env, want 440"; exit 1; }
+        test "$mode_env" = "440" || { echo "sagemaker-ssh-env-keep mode $mode_env, want 440"; exit 1; }
     '
 
 run_test "configure: visudo -cf accepts installed sudoers" \
     docker_run_root "$IMAGE" -c '
         apt-get update -qq && apt-get install -y -qq openssh-server sudo >/dev/null 2>&1
-        baseline-ssh configure
+        sagemaker-ssh configure
         visudo -cf /etc/sudoers.d/ssm-agent-users
-        visudo -cf /etc/sudoers.d/baseline-ssh-env-keep
+        visudo -cf /etc/sudoers.d/sagemaker-ssh-env-keep
     '
 
 run_test "configure: rejects malformed sudoers without installing" \
@@ -165,26 +193,26 @@ run_test "configure: rejects malformed sudoers without installing" \
 exit 1
 EOF
         chmod +x /usr/sbin/visudo
-        ! baseline-ssh configure
+        ! sagemaker-ssh configure
         # Restore for the test summary
         mv /usr/sbin/visudo.real /usr/sbin/visudo
         # Tempfile must not survive a failed apply
-        ! test -f /etc/sudoers.d/ssm-agent-users.baseline-ssh.tmp
-        ! test -f /etc/sudoers.d/baseline-ssh-env-keep.baseline-ssh.tmp
+        ! test -f /etc/sudoers.d/ssm-agent-users.sagemaker-ssh.tmp
+        ! test -f /etc/sudoers.d/sagemaker-ssh-env-keep.sagemaker-ssh.tmp
     '
 
 # ---------- set-owner ----------
 
 run_test "set-owner: writes owner as sagemaker-user" \
     docker_run "$IMAGE" -c '
-        baseline-ssh set-owner "jacob.beaudin"
+        sagemaker-ssh set-owner "jacob.beaudin"
         test "$(cat /home/sagemaker-user/.sm-ssh-owner)" = "jacob.beaudin"
     '
 
 run_test "set-owner: idempotent (preserves first writer)" \
     docker_run "$IMAGE" -c '
-        baseline-ssh set-owner "alice"
-        baseline-ssh set-owner "bob"
+        sagemaker-ssh set-owner "alice"
+        sagemaker-ssh set-owner "bob"
         test "$(cat /home/sagemaker-user/.sm-ssh-owner)" = "alice"
     '
 
@@ -198,8 +226,8 @@ run_test "set-owner: sagemaker-user cannot write to /root" \
 run_test "env save: permissions are 0600" \
     docker_run_root "$IMAGE" -c '
         apt-get update -qq && apt-get install -y -qq openssh-server >/dev/null 2>&1
-        baseline-ssh configure
-        RUST_LOG=baseline_ssh=debug timeout 5 baseline-ssh start 2>&1 || true
+        sagemaker-ssh configure
+        RUST_LOG=sagemaker_ssh=debug timeout 5 sagemaker-ssh start 2>&1 || true
         test -f /etc/environment
         perms=$(stat -c "%a" /etc/environment)
         test "$perms" = "600"
@@ -207,7 +235,7 @@ run_test "env save: permissions are 0600" \
 
 # Stock Ubuntu /etc/environment pre-exists at 0644. OpenOptions::mode only
 # applies on O_CREAT, so a truncate-write without the atomic-rename path
-# would leave API keys / AWS creds / CodeArtifact tokens world-readable.
+# would leave API keys and AWS credentials world-readable.
 run_test "env save: 0644 target is force-chmod'd to 0600" \
     docker_run_root "$IMAGE" -c '
         apt-get update -qq && apt-get install -y -qq openssh-server >/dev/null 2>&1
@@ -215,33 +243,33 @@ run_test "env save: 0644 target is force-chmod'd to 0600" \
         echo "PRE_EXISTING=yes" > /etc/environment
         chmod 0644 /etc/environment
         test "$(stat -c %a /etc/environment)" = "644"
-        baseline-ssh configure
-        timeout 5 baseline-ssh start 2>&1 || true
+        sagemaker-ssh configure
+        timeout 5 sagemaker-ssh start 2>&1 || true
         test "$(stat -c %a /etc/environment)" = "600"
     '
 
 run_test "env save: blocks HOME and PWD" \
     docker_run_root "$IMAGE" -c '
         apt-get update -qq && apt-get install -y -qq openssh-server >/dev/null 2>&1
-        baseline-ssh configure
-        timeout 5 baseline-ssh start 2>&1 || true
+        sagemaker-ssh configure
+        timeout 5 sagemaker-ssh start 2>&1 || true
         ! grep "^HOME=" /etc/environment
         ! grep "^PWD=" /etc/environment
     '
 
 run_test "env save: saves custom env vars" \
-    docker_run_root -e BASELINE_TEST_VAR="hello" "$IMAGE" -c '
+    docker_run_root -e SAGEMAKER_SSH_TEST_VAR="hello" "$IMAGE" -c '
         apt-get update -qq && apt-get install -y -qq openssh-server >/dev/null 2>&1
-        baseline-ssh configure
-        timeout 5 baseline-ssh start 2>&1 || true
-        grep -q "BASELINE_TEST_VAR" /etc/environment
+        sagemaker-ssh configure
+        timeout 5 sagemaker-ssh start 2>&1 || true
+        grep -q "SAGEMAKER_SSH_TEST_VAR" /etc/environment
     '
 
 run_test "env save: START_SSH is always false" \
     docker_run_root -e START_SSH=true "$IMAGE" -c '
         apt-get update -qq && apt-get install -y -qq openssh-server >/dev/null 2>&1
-        baseline-ssh configure
-        timeout 5 baseline-ssh start 2>&1 || true
+        sagemaker-ssh configure
+        timeout 5 sagemaker-ssh start 2>&1 || true
         grep -q "START_SSH=.false." /etc/environment
         ! grep "START_SSH=.true." /etc/environment
     '
@@ -249,12 +277,12 @@ run_test "env save: START_SSH is always false" \
 run_test "env save: newlines stripped from values" \
     docker_run_root "$IMAGE" -c '
         apt-get update -qq && apt-get install -y -qq openssh-server >/dev/null 2>&1
-        baseline-ssh configure
-        export BASELINE_NEWLINE_TEST="line1
+        sagemaker-ssh configure
+        export SAGEMAKER_SSH_NEWLINE_TEST="line1
 line2"
-        timeout 5 baseline-ssh start 2>&1 || true
+        timeout 5 sagemaker-ssh start 2>&1 || true
         # Should be on a single line (newline stripped)
-        line_count=$(grep -c "BASELINE_NEWLINE_TEST" /etc/environment)
+        line_count=$(grep -c "SAGEMAKER_SSH_NEWLINE_TEST" /etc/environment)
         test "$line_count" = "1"
     '
 
@@ -262,12 +290,12 @@ line2"
 
 run_test "status: reports degraded when services not running" \
     docker_run_root "$IMAGE" -c '
-        ! baseline-ssh status
+        ! sagemaker-ssh status
     '
 
 # ---------- stop ----------
 
-# `baseline-ssh stop` must deregister the SSM managed instance; otherwise
+# `sagemaker-ssh stop` must deregister the SSM managed instance; otherwise
 # repeated start/stop cycles accumulate orphan `mi-*` entries in AWS. A real
 # AWS round-trip is not possible in the test container, so we stage a
 # registration file and assert the deregister code path runs. The actual
@@ -276,10 +304,10 @@ run_test "status: reports degraded when services not running" \
 run_test "stop: attempts SSM deregistration when registration file exists" \
     docker_run_root "$IMAGE" -c '
         apt-get update -qq && apt-get install -y -qq openssh-server sudo >/dev/null 2>&1
-        baseline-ssh configure
+        sagemaker-ssh configure
         mkdir -p /var/lib/amazon/ssm
         echo "{\"ManagedInstanceID\": \"mi-deadbeef00000001\"}" > /var/lib/amazon/ssm/registration
-        OUT=$(AWS_REGION=us-west-2 RUST_LOG=baseline_ssh=debug,info baseline-ssh stop 2>&1 || true)
+        OUT=$(AWS_REGION=us-west-2 RUST_LOG=sagemaker_ssh=debug,info sagemaker-ssh stop 2>&1 || true)
         echo "$OUT"
         echo "$OUT" | grep -q "deregistering SSM managed instance"
     '
@@ -301,39 +329,11 @@ run_test "start: SDK config built exactly once (shared across AWS calls)" \
 run_test "start: spawned children inherit START_SSH=false" \
     docker_run_scenario start_ssh_child_env.sh
 
-# ---------- wait ----------
+run_test "stop: signals a live daemon through the pidlock" \
+    docker_run_scenario stop_live_daemon.sh
 
-run_test "wait: stop signal detected" \
-    docker_run "$IMAGE" -c '
-        baseline-ssh wait for 30 &
-        WAIT_PID=$!
-        sleep 1
-        baseline-ssh wait stop
-        wait $WAIT_PID
-        test $? -eq 0
-    '
-
-run_test "wait: times out correctly" \
-    docker_run "$IMAGE" -c '
-        START=$(date +%s)
-        baseline-ssh wait for 2
-        END=$(date +%s)
-        ELAPSED=$((END - START))
-        test $ELAPSED -ge 2
-        test $ELAPSED -le 4
-    '
-
-run_test "wait: stale signal file does not cause immediate exit" \
-    docker_run "$IMAGE" -c '
-        # Create stale signal file
-        touch /tmp/baseline-ssh-wait-stopped
-        # Wait should clean it up and then timeout (not instant exit)
-        START=$(date +%s)
-        baseline-ssh wait for 2
-        END=$(date +%s)
-        ELAPSED=$((END - START))
-        test $ELAPSED -ge 2
-    '
+run_test "stop: waits for a slow daemon and stops an orphaned agent before deregistering" \
+    docker_run_scenario stop_waits_for_agent.sh
 
 # ---------- summary ----------
 

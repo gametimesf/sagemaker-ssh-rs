@@ -1,14 +1,14 @@
 [package]
-name = "baseline-ssh"
-version = "0.3.3"
+name = "sagemaker-ssh"
+version = "1.0.0"
 edition = "2024"
 # File::try_lock in pidlock.rs stabilized in 1.89; edition 2024 alone only needs 1.85.
 rust-version = "1.89"
 description = "SSH daemon for AWS SageMaker containers via SSM Session Manager"
-license = "LicenseRef-Proprietary"
+license = "MIT"
 
 [[bin]]
-name = "baseline-ssh"
+name = "sagemaker-ssh"
 path = "src/main.rs"
 
 [dependencies]

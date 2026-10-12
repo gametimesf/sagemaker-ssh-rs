@@ -1,12 +1,12 @@
 name: Release Please
 
 # Automated semver releases. release-please maintains a Release PR from
-# Conventional Commits on main (fix: patch, feat: minor, feat!: major,
-# softened pre-1.0 by bump-minor-pre-major). Merging that PR tags the
-# release, and the build job below publishes the binary two ways:
+# Conventional Commits on main # (fix: patch, feat: minor, feat!: major). Merging that PR tags the
+# release, and the build job below builds the canonical Dockerfile once and
+# publishes the result two ways:
 #   1. tar.gz + sha256 on the GitHub Release, for humans and scripts
-#   2. a scratch image at <ecr>/baseline-ssh:<tag>, which the the base image/baseline
-#      image consumes via COPY --from instead of building from source
+#   2. the scratch image at ghcr.io/<owner>/<repo>:<tag>, so an image build
+#      can COPY --from it instead of building from source
 
 on:
   push:
@@ -18,7 +18,6 @@ permissions:
 
 env:
   TARGET: x86_64-unknown-linux-musl
-  ECR_REGISTRY: registry.example.com
 
 jobs:
   release-please:
@@ -39,32 +38,53 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: write # gh release upload
-      id-token: write # OIDC for the ECR push role
+      packages: write # ghcr push
     steps:
       - uses: actions/checkout@v4
 
-      # rustup installs the toolchain, musl target, and components pinned
-      # in rust-toolchain.toml on the first cargo invocation; no separate
-      # toolchain action needed.
-      - name: Install musl tools
-        run: sudo apt-get update && sudo apt-get install -y musl-tools
+      - uses: docker/setup-buildx-action@v3
 
-      - uses: Swatinem/rust-cache@v2
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Test
-        run: cargo test --locked
+      - name: Image name
+        id: image
+        env:
+          TAG_NAME: ${{ needs.release-please.outputs.tag_name }}
+        run: echo "ref=ghcr.io/${GITHUB_REPOSITORY,,}:$TAG_NAME" >> "$GITHUB_OUTPUT"
 
-      - name: Build release binary
-        run: cargo build --release --locked --target "$TARGET"
+      # One build from the canonical Dockerfile: tests run in cargo's
+      # build stage are not repeated here because ci.yml already gated main.
+      - name: Build release image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          target: release
+          load: true
+          tags: ${{ steps.image.outputs.ref }}
+          cache-from: type=gha
+
+      - name: Extract binary
+        env:
+          IMAGE: ${{ steps.image.outputs.ref }}
+        run: |
+          mkdir -p dist
+          cid=$(docker create "$IMAGE" /sagemaker-ssh)
+          docker cp "$cid":/sagemaker-ssh dist/sagemaker-ssh
+          docker rm "$cid" >/dev/null
 
       # The rust release-type keeps Cargo.toml in lockstep with the tag,
       # so this should never fire; it exists to make tag/binary version
-      # drift impossible to ship rather than merely unlikely.
+      # drift impossible to ship rather than merely unlikely. The binary is
+      # x86_64 Linux, so it runs under QEMU on the runner only if needed.
       - name: Verify binary version matches release tag
         env:
           TAG_NAME: ${{ needs.release-please.outputs.tag_name }}
         run: |
-          BIN_VERSION=$("target/$TARGET/release/baseline-ssh" --version | awk '{print $2}')
+          BIN_VERSION=$(docker run --rm --platform linux/amd64 -v "$PWD/dist:/d:ro" alpine:3.20 /d/sagemaker-ssh --version | awk '{print $2}')
           if [ "v$BIN_VERSION" != "$TAG_NAME" ]; then
             echo "binary reports $BIN_VERSION but release tag is $TAG_NAME"
             exit 1
@@ -75,27 +95,15 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           TAG_NAME: ${{ needs.release-please.outputs.tag_name }}
         run: |
-          tar czf "baseline-ssh-$TARGET.tar.gz" -C "target/$TARGET/release" baseline-ssh
-          sha256sum "baseline-ssh-$TARGET.tar.gz" > "baseline-ssh-$TARGET.tar.gz.sha256"
+          tar czf "sagemaker-ssh-$TARGET.tar.gz" -C dist sagemaker-ssh
+          sha256sum "sagemaker-ssh-$TARGET.tar.gz" > "sagemaker-ssh-$TARGET.tar.gz.sha256"
           gh release upload "$TAG_NAME" \
-            "baseline-ssh-$TARGET.tar.gz" \
-            "baseline-ssh-$TARGET.tar.gz.sha256"
-
-      - uses: aws-actions/configure-aws-credentials@v5
-        with:
-          role-to-assume: arn:aws:iam::000000000000:role/example-ecr-push
-          aws-region: us-west-2
-
-      - uses: aws-actions/amazon-ecr-login@v2
+            "sagemaker-ssh-$TARGET.tar.gz" \
+            "sagemaker-ssh-$TARGET.tar.gz.sha256"
 
       # Scratch image holding only the static binary. Consumers pin the
       # exact semver tag; no latest tag is pushed on purpose.
-      - name: Push binary image to ECR
+      - name: Push release image to GHCR
         env:
-          TAG_NAME: ${{ needs.release-please.outputs.tag_name }}
-        run: |
-          printf 'FROM scratch\nCOPY baseline-ssh /baseline-ssh\n' > Dockerfile.release
-          docker build -f Dockerfile.release \
-            -t "$ECR_REGISTRY/baseline-ssh:$TAG_NAME" \
-            "target/$TARGET/release"
-          docker push "$ECR_REGISTRY/baseline-ssh:$TAG_NAME"
+          IMAGE: ${{ steps.image.outputs.ref }}
+        run: docker push "$IMAGE"

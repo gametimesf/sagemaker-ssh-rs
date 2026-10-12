@@ -3,8 +3,16 @@
 //! Region detection from environment, IAM role suffix extraction from ARNs,
 //! and the single `SdkConfig` builder shared by every AWS call site.
 
+use std::time::Duration;
+
+use aws_config::timeout::TimeoutConfig;
 use aws_config::{BehaviorVersion, Region, SdkConfig};
 use thiserror::Error;
+
+/// Whole-operation ceiling for every AWS call (retries included). The SDK's
+/// defaults bound connect time but not the operation, so a stalled endpoint
+/// could otherwise hang startup or shutdown indefinitely.
+const OPERATION_TIMEOUT: Duration = Duration::from_secs(20);
 
 /// Default region when neither `AWS_REGION` nor `AWS_DEFAULT_REGION` is set.
 /// Hard-coded to match the historical sagemaker-ssh-helper fallback so a
@@ -24,6 +32,11 @@ pub const DEFAULT_REGION: &str = "us-west-2";
 pub async fn load_sdk_config(region: &str) -> SdkConfig {
     let cfg = aws_config::defaults(BehaviorVersion::v2026_01_12())
         .region(Region::new(region.to_string()))
+        .timeout_config(
+            TimeoutConfig::builder()
+                .operation_timeout(OPERATION_TIMEOUT)
+                .build(),
+        )
         .load()
         .await;
     // Marker for the container integration test: each `start` must emit this

@@ -1,20 +1,19 @@
-//! baseline-ssh: SSH daemon for AWS SageMaker containers.
+//! sagemaker-ssh: SSH daemon for AWS SageMaker containers.
 //!
-//! Provides SSH access to SageMaker Studio, Notebook, Training, Processing,
-//! and Transform containers via AWS Systems Manager (SSM) Session Manager.
+//! Provides SSH access to SageMaker Studio containers via AWS Systems
+//! Manager (SSM) Session Manager.
 //! Replaces the Python/bash `sagemaker-ssh-helper` with a single static binary.
 //!
 //! # Subcommands
 //!
 //! - `configure` — patch sshd_config, write SSM agent config, create sudoers
-//! - `set-owner` — record the IAM user who owns this instance
+//! - `set-owner` — record the owner identifier for this instance
 //! - `start` — launch sshd, create SSM activation, register + run agent
 //! - `stop` / `status` — process management
-//! - `wait` — block entrypoint for training/processing SSH access
 //!
 //! # Logging
 //!
-//! Set `RUST_LOG=baseline_ssh=debug` for verbose diagnostic output.
+//! Set `RUST_LOG=sagemaker_ssh=debug` for verbose diagnostic output.
 //! All log lines use structured tracing fields for CloudWatch Logs Insights queries.
 
 // All Unix syscalls (kill, flock, dup2, geteuid) go through std or the nix
@@ -31,7 +30,6 @@ mod pidlock;
 mod sshd;
 mod ssm;
 mod tags;
-mod wait;
 
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
@@ -41,7 +39,7 @@ const PID1_STDOUT: &str = "/proc/1/fd/1";
 /// CLI entrypoint. Parsed by clap from command-line arguments.
 #[derive(Parser)]
 #[command(
-    name = "baseline-ssh",
+    name = "sagemaker-ssh",
     version,
     about = "SSH daemon for SageMaker containers"
 )]
@@ -57,16 +55,17 @@ enum Commands {
     Configure,
     /// Set the SSH owner identity (idempotent, first-writer-wins)
     SetOwner {
-        /// IAM user ID (e.g. "jacob.beaudin")
+        /// Owner identifier written to the SSHOwner tag (e.g. "jane.doe")
         user_id: String,
     },
     /// Start sshd + SSM agent (blocks until signal)
     Start {
-        /// SSH owner identity to tag the SSM activation with. Overrides the
-        /// file at `/home/sagemaker-user/.sm-ssh-owner` when set. The LCC
-        /// passes this explicitly so the daemon does not depend on EFS read
-        /// visibility between the sagemaker-user who wrote the file and the
-        /// root daemon that reads it.
+        /// Owner identifier to tag the SSM activation with (free-form string,
+        /// e.g. "jane.doe"). Overrides the file at
+        /// `/home/sagemaker-user/.sm-ssh-owner` when set. Pass it from the
+        /// lifecycle configuration script so the daemon does not depend on
+        /// read visibility between the sagemaker-user who wrote the file and
+        /// the root daemon that reads it.
         #[arg(long)]
         owner: Option<String>,
         /// Redirect daemon stdout/stderr to PID 1 stdout after sudo/root
@@ -78,33 +77,16 @@ enum Commands {
     Stop,
     /// Check daemon health (exit 0 = healthy, exit 1 = degraded)
     Status,
-    /// Wait for SSH connection (training/processing jobs)
-    Wait {
-        #[command(subcommand)]
-        action: WaitAction,
-    },
-}
-
-/// Sub-actions for the `wait` command.
-#[derive(Subcommand)]
-enum WaitAction {
-    /// Block for N seconds waiting for connection
-    For {
-        /// Maximum seconds to wait
-        seconds: u64,
-    },
-    /// Signal the wait loop to stop
-    Stop,
 }
 
 fn main() {
     let cli = Cli::parse();
 
-    // Default to info level. Set RUST_LOG=baseline_ssh=debug for verbose output.
+    // Default to info level. Set RUST_LOG=sagemaker_ssh=debug for verbose output.
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::from_default_env().add_directive(
-                "baseline_ssh=info"
+                "sagemaker_ssh=info"
                     .parse()
                     .expect("BUG: invalid tracing directive"),
             ),
@@ -141,10 +123,6 @@ async fn dispatch(cli: Cli) -> Result<()> {
         }
         Commands::Stop => agent::stop_all().await,
         Commands::Status => agent::health_check(),
-        Commands::Wait { action } => match action {
-            WaitAction::For { seconds } => wait::block_until_signal(seconds).await,
-            WaitAction::Stop => wait::send_stop_signal(),
-        },
     }
 }
 
@@ -207,7 +185,7 @@ mod tests {
 
     #[test]
     fn start_defaults_to_inherited_stdio() {
-        let cli = Cli::try_parse_from(["baseline-ssh", "start"]).unwrap();
+        let cli = Cli::try_parse_from(["sagemaker-ssh", "start"]).unwrap();
         match cli.command {
             Commands::Start {
                 owner,
@@ -223,7 +201,7 @@ mod tests {
     #[test]
     fn start_accepts_container_stdout_log_flag() {
         let cli = Cli::try_parse_from([
-            "baseline-ssh",
+            "sagemaker-ssh",
             "start",
             "--owner",
             "test.user",
@@ -245,13 +223,13 @@ mod tests {
 
     /// Child half of `log_redirection_redirects_process_stdio`. A no-op in
     /// normal test runs; when the parent test re-executes this binary with
-    /// `BASELINE_SSH_REDIRECT_TARGET` set, it runs `redirect_stdio_to_path`
+    /// `SAGEMAKER_SSH_REDIRECT_TARGET` set, it runs `redirect_stdio_to_path`
     /// against that target and writes marker lines through the process-global
     /// stdout/stderr. Runs in a subprocess because dup2 onto fds 1 and 2
     /// would clobber the test harness's own output streams in-process.
     #[test]
     fn redirect_stdio_child_writes_through_redirected_fds() {
-        let Ok(target) = std::env::var("BASELINE_SSH_REDIRECT_TARGET") else {
+        let Ok(target) = std::env::var("SAGEMAKER_SSH_REDIRECT_TARGET") else {
             return;
         };
         redirect_stdio_to_path(&target).unwrap();
@@ -275,7 +253,10 @@ mod tests {
                 "--exact",
                 "--nocapture",
             ])
-            .env("BASELINE_SSH_REDIRECT_TARGET", target_path.to_str().unwrap())
+            .env(
+                "SAGEMAKER_SSH_REDIRECT_TARGET",
+                target_path.to_str().unwrap(),
+            )
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
             .status()

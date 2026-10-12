@@ -36,7 +36,7 @@ const BLOCKLIST_PREFIX: &str = "BASH_FUNC_";
 /// login; see [`render_environment`].
 ///
 /// File is written with mode 0600 (root-only) because the environment contains
-/// secrets like API keys and CodeArtifact tokens. PAM's pam_env runs as root
+/// secrets like API keys and registry tokens. PAM's pam_env runs as root
 /// when loading /etc/environment for new sessions, so 0600 is sufficient.
 ///
 /// Uses atomic tempfile+rename because `OpenOptions::mode(0o600)` only applies
@@ -50,7 +50,7 @@ pub fn save_environment(path: &str) -> anyhow::Result<()> {
 
     // Atomic tempfile + rename to force 0600 even when the target pre-exists
     // at a weaker mode (see doc comment above).
-    let tmp_path = format!("{path}.baseline-ssh.tmp");
+    let tmp_path = format!("{path}.sagemaker-ssh.tmp");
     {
         let mut file = std::fs::OpenOptions::new()
             .write(true)
@@ -92,7 +92,7 @@ pub fn save_environment(path: &str) -> anyhow::Result<()> {
 /// `".."` but does not evaluate shell escapes, so any embedded quote in the
 /// value either truncates early (when PAM finds the matching outer quote) or
 /// leaves a literal escape sequence visible in the SSH session. The expected
-/// contents (AWS credentials, CodeArtifact tokens, API keys) do not contain
+/// contents (AWS credentials, registry tokens, API keys) do not contain
 /// quote characters; stripping is defensive.
 fn render_environment<K: AsRef<str>, V: AsRef<str>>(
     vars: impl IntoIterator<Item = (K, V)>,
@@ -149,12 +149,12 @@ mod tests {
     #[test]
     fn render_includes_var_and_blocks_shell_vars() {
         let content = render_environment([
-            ("BASELINE_SSH_TEST_VAR", "hello"),
+            ("SAGEMAKER_SSH_TEST_VAR", "hello"),
             ("HOME", "/root"),
             ("PWD", "/tmp"),
         ]);
 
-        assert!(content.contains(r#"BASELINE_SSH_TEST_VAR="hello""#));
+        assert!(content.contains(r#"SAGEMAKER_SSH_TEST_VAR="hello""#));
         assert!(content.contains(r#"START_SSH="false""#));
         for line in content.lines() {
             assert!(!line.starts_with("HOME="), "HOME should be blocked");
@@ -222,7 +222,7 @@ mod tests {
         let path = dir.path().join("environment");
         let path_str = path.to_str().unwrap();
         save_environment(path_str).unwrap();
-        let tmp = dir.path().join("environment.baseline-ssh.tmp");
+        let tmp = dir.path().join("environment.sagemaker-ssh.tmp");
         assert!(!tmp.exists(), "tempfile should have been renamed away");
     }
 

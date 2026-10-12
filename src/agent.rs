@@ -9,7 +9,7 @@
 //! exits during SSM activation / registration flow through the same outer
 //! cleanup so any partially created managed instance is deregistered.
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use aws_config::SdkConfig;
@@ -35,11 +35,31 @@ use crate::{aws, env, metadata, owner, pidlock, sshd, ssm};
 /// this module pins the invariant so a "fix" fails loudly.
 const AGENT_COMM: &str = "amazon-ssm-agen";
 
+/// How long the daemon waits for its SSM agent to exit after SIGTERM before
+/// SIGKILL, and how long it then waits to reap the killed child.
+const AGENT_SHUTDOWN_GRACE: Duration = Duration::from_secs(10);
+const AGENT_REAP_GRACE: Duration = Duration::from_secs(2);
+
+/// How long `stop` waits for a live daemon to finish its own shutdown before
+/// SIGKILL. It must exceed the daemon's worst-case shutdown: the agent wait
+/// and reap above, then a deregistration attempt (`ssm::DEREGISTER_TIMEOUT`),
+/// then `sshd::stop` (`service ssh stop`, normally well under a second), or
+/// `stop` would kill a daemon that is doing exactly what `stop` wants. The
+/// unit test `stop_grace_exceeds_daemon_shutdown_budget` pins the sum. The
+/// 30 s registration-settle wait in `run_daemon_inner` exceeds this on
+/// purpose: a `stop` during registration SIGKILLs the daemon, and `stop`'s
+/// own agent stop and deregistration cover that case.
+const STOP_GRACE: Duration = Duration::from_secs(25);
+
+/// How long to wait for an orphaned SSM agent to exit on SIGTERM before
+/// SIGKILL. The agent normally exits well under a second.
+const AGENT_STOP_GRACE: Duration = Duration::from_secs(3);
+
 /// Run the full daemon lifecycle. Blocks until signal or agent exit.
 ///
 /// `owner_override` takes precedence over the owner file when non-empty; the
-/// LCC uses this to pass the IAM username explicitly so the daemon is not
-/// coupled to the owner file's cross-session read visibility.
+/// lifecycle script uses this to pass the owner identifier explicitly so the
+/// daemon is not coupled to the owner file's cross-session read visibility.
 ///
 /// Sequence:
 /// 1. Acquire PID lock (flock held until process exit)
@@ -54,17 +74,17 @@ const AGENT_COMM: &str = "amazon-ssm-agen";
 ///    g. Run agent in foreground (blocks; signal triggers graceful shutdown)
 /// 4. Cleanup: deregister instance, stop sshd, release pidlock
 pub async fn run_daemon(owner_override: Option<String>) -> Result<()> {
-    tracing::info!("starting baseline-ssh daemon");
+    tracing::info!("starting sagemaker-ssh daemon");
 
-    // Clean up an SSM agent left running by a hard-killed previous
-    // daemon. Exact-comm match against the kernel-truncated agent name;
-    // see the `AGENT_COMM` doc for the rationale and the substring
-    // hazard this avoids.
-    let _ = std::process::Command::new("pkill")
-        .args(["-x", AGENT_COMM])
-        .status();
-
+    // Take the lock first: if a previous daemon is still alive, acquire
+    // SIGTERMs it and waits, so it stops its own agent and deregisters
+    // through its normal shutdown path instead of having the agent shot
+    // out from under it here.
     pidlock::acquire()?;
+
+    // An SSM agent left running by a hard-killed previous daemon must be
+    // gone before we touch its registration below.
+    stop_orphaned_agent();
 
     // Resolve region up front so it's available to cleanup below even if the
     // scoped body returns early.
@@ -86,14 +106,31 @@ pub async fn run_daemon(owner_override: Option<String>) -> Result<()> {
 
     // Everything fallible runs inside this block so `?` early-returns flow
     // through the unconditional cleanup below. Without the scope, a pre-SSM
-    // error (resolve_owner, env::save_environment, sshd::start) would leave
-    // /var/run/baseline-ssh.pid on disk.
+    // error (resolve_owner, env::save_environment, sshd::start) would skip
+    // deregistration and `sshd::stop`.
     let result: Result<()> = async {
         // Register signal handlers early so SIGTERM during SSM activation or
         // registration is caught by the selects inside run_daemon_inner.
         let mut sigterm =
             tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
         let mut sigint = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())?;
+
+        // A registration file left by a previous daemon that died without
+        // cleanup (SIGKILL, OOM, the pidlock escalation above) still names
+        // a live managed instance. Deregister it before creating a new
+        // activation so the restart does not leave a stale `mi-*` under the
+        // owner's tag. No-op when no registration file exists. Signal-aware
+        // so a stop during this wait still ends through the cleanup below.
+        tokio::select! {
+            biased;
+            _ = sigterm.recv() => {
+                anyhow::bail!("SIGTERM received during stale registration cleanup");
+            }
+            _ = sigint.recv() => {
+                anyhow::bail!("SIGINT received during stale registration cleanup");
+            }
+            _ = ssm::deregister_instance(&sdk_config) => {}
+        }
 
         let probe = metadata::detect();
         tracing::info!(
@@ -256,7 +293,7 @@ async fn run_agent_foreground(
     // is ignored; the wait below observes the exit either way.
     let _ = kill(Pid::from_raw(child_pid_i32), Signal::SIGTERM);
 
-    match tokio::time::timeout(Duration::from_secs(10), &mut wait_handle).await {
+    match tokio::time::timeout(AGENT_SHUTDOWN_GRACE, &mut wait_handle).await {
         Ok(Ok(Ok(status))) => {
             tracing::info!(exit_status = %status, "SSM agent exited gracefully");
         }
@@ -269,11 +306,12 @@ async fn run_agent_foreground(
         Err(_) => {
             tracing::warn!(
                 pid = child_pid,
-                "SSM agent did not exit within 10s, escalating to SIGKILL"
+                grace_secs = AGENT_SHUTDOWN_GRACE.as_secs(),
+                "SSM agent did not exit within the grace period, escalating to SIGKILL"
             );
             // ESRCH is harmless if the child exited during the 10s window.
             let _ = kill(Pid::from_raw(child_pid_i32), Signal::SIGKILL);
-            let _ = tokio::time::timeout(Duration::from_secs(2), wait_handle).await;
+            let _ = tokio::time::timeout(AGENT_REAP_GRACE, wait_handle).await;
         }
     }
 
@@ -299,13 +337,17 @@ fn agent_command() -> std::process::Command {
 /// Async so that `ssm::deregister_instance` can run. Without it, repeated
 /// stop/start cycles would accumulate orphan managed instances in AWS.
 pub async fn stop_all() -> Result<()> {
-    tracing::info!("stopping baseline-ssh");
-    // Exact-comm match against the kernel-truncated agent name. See
-    // `AGENT_COMM` for the rationale and the substring hazard this
-    // avoids relative to `pkill -f amazon-ssm-agent`.
-    let _ = std::process::Command::new("pkill")
-        .args(["-x", AGENT_COMM])
-        .status();
+    tracing::info!("stopping sagemaker-ssh");
+    // Taking the pidlock SIGTERMs a live daemon and waits for it to exit,
+    // so the daemon runs its own shutdown (agent SIGTERM, deregister, sshd
+    // stop) and exits 0. Killing the agent directly instead made the daemon
+    // log "SSM agent exited unexpectedly" and exit 1 on every clean stop,
+    // with both processes racing to deregister the same instance. The wait
+    // is longer than the daemon's own shutdown budget so a slow agent never
+    // gets the daemon SIGKILLed mid-cleanup. The steps below remain for a
+    // daemon that was already dead or had to be killed.
+    pidlock::acquire_within(STOP_GRACE)?;
+    stop_orphaned_agent();
     let region = aws::detect_region().unwrap_or_else(|| aws::DEFAULT_REGION.to_string());
     let sdk_config = aws::load_sdk_config(&region).await;
     ssm::deregister_instance(&sdk_config).await;
@@ -313,6 +355,48 @@ pub async fn stop_all() -> Result<()> {
     pidlock::release();
     tracing::info!("stopped");
     Ok(())
+}
+
+/// Stop any SSM agent process that outlived its daemon: SIGTERM, wait up to
+/// `AGENT_STOP_GRACE`, then SIGKILL. Returns once no agent process remains,
+/// so deregistration never races a still-running agent. Exact-comm match
+/// against the kernel-truncated agent name; see `AGENT_COMM` for the
+/// substring hazard this avoids relative to `pkill -f`.
+fn stop_orphaned_agent() {
+    if !agent_process_running() {
+        tracing::debug!("no SSM agent process running");
+        return;
+    }
+    tracing::warn!("SSM agent outlived its daemon; stopping it");
+    let _ = std::process::Command::new("pkill")
+        .args(["-x", AGENT_COMM])
+        .status();
+    let deadline = Instant::now() + AGENT_STOP_GRACE;
+    while Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(200));
+        if !agent_process_running() {
+            tracing::info!("SSM agent stopped");
+            return;
+        }
+    }
+    tracing::warn!(
+        grace_secs = AGENT_STOP_GRACE.as_secs(),
+        "SSM agent did not exit within the grace period, sending SIGKILL"
+    );
+    let _ = std::process::Command::new("pkill")
+        .args(["-KILL", "-x", AGENT_COMM])
+        .status();
+    std::thread::sleep(Duration::from_millis(200));
+    tracing::info!("SSM agent stopped");
+}
+
+/// Exact-comm check for a running SSM agent process.
+fn agent_process_running() -> bool {
+    std::process::Command::new("pgrep")
+        .args(["-x", AGENT_COMM])
+        .stdout(std::process::Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success())
 }
 
 /// Check health of sshd and SSM agent. Returns error if either is not running.
@@ -402,13 +486,13 @@ pub(crate) fn resolve_owner_at(owner_override: Option<String>, path: &str) -> Re
     let owner = owner::read(path).with_context(|| {
         format!(
             "owner resolution failed (source=file, path={path}, euid={euid}); \
-             pass --owner explicitly from the LCC to bypass the file"
+             pass --owner explicitly from the lifecycle script to bypass the file"
         )
     })?;
     let trimmed = owner.trim();
     if trimmed.is_empty() {
         anyhow::bail!(
-            "owner file {path} is empty (euid={euid}); pass --owner explicitly from the LCC"
+            "owner file {path} is empty (euid={euid}); pass --owner explicitly from the lifecycle script"
         );
     }
     tracing::info!(owner = %trimmed, source = "file", "resolved instance owner");
@@ -432,6 +516,24 @@ mod tests {
         assert_eq!(FULL_AGENT_NAME.len(), 16);
         assert_eq!(AGENT_COMM.len(), 15);
         assert_eq!(AGENT_COMM, &FULL_AGENT_NAME[..15]);
+    }
+
+    /// `stop` must outlast the daemon's own worst-case shutdown (agent
+    /// SIGTERM wait, SIGKILL reap, deregistration attempt) with room for
+    /// `service ssh stop`, or it SIGKILLs a daemon mid-cleanup. Asserting
+    /// the relationship, not the literal, so the budgets cannot drift apart.
+    #[test]
+    fn stop_grace_exceeds_daemon_shutdown_budget() {
+        let daemon_worst_case =
+            AGENT_SHUTDOWN_GRACE + AGENT_REAP_GRACE + crate::ssm::DEREGISTER_TIMEOUT;
+        let sshd_stop_margin = Duration::from_secs(3);
+        assert!(
+            STOP_GRACE >= daemon_worst_case + sshd_stop_margin,
+            "STOP_GRACE {:?} must be at least the daemon's worst case {:?} plus {:?} for sshd stop",
+            STOP_GRACE,
+            daemon_worst_case,
+            sshd_stop_margin,
+        );
     }
 
     /// Pin the re-entry guard: SSM session shells inherit the agent's

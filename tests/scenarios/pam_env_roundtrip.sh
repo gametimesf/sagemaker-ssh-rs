@@ -19,22 +19,22 @@ fi
 
 # The bug-triggering value contains an apostrophe AND a double quote.
 # After the fix both are stripped from the value.
-export BASELINE_PAM_TEST="its a double quote test"
-export BASELINE_PAM_APOS="it's an apostrophe"
-export BASELINE_PAM_MIXED='it'\''s "mixed"'
+export SAGEMAKER_SSH_PAM_TEST="its a double quote test"
+export SAGEMAKER_SSH_PAM_APOS="it's an apostrophe"
+export SAGEMAKER_SSH_PAM_MIXED='it'\''s "mixed"'
 
-baseline-ssh configure
+sagemaker-ssh configure
 
-# `baseline-ssh start` will fail at SSM activation (no AWS creds in the test
+# `sagemaker-ssh start` will fail at SSM activation (no AWS creds in the test
 # container), but env::save and sshd::start run first. Timeout + ||true so
 # we don't fail the test on the expected SSM failure.
 #
-# --owner bypasses the EFS-backed owner file that isn't present in this
-# test container (an internal ticket). Without it the daemon errors at owner
+# --owner bypasses the owner file that isn't present in this
+# test container. Without it the daemon errors at owner
 # resolution, which still runs AFTER env::save+sshd::start so /etc/environment
 # would still be written — but passing --owner keeps the test deterministic
 # about what it's exercising.
-timeout 10 baseline-ssh start --owner "test.user" >/tmp/start.log 2>&1 || true
+timeout 10 sagemaker-ssh start --owner "test.user" >/tmp/start.log 2>&1 || true
 
 # /etc/environment must not contain the old shell-escape artefact.
 if grep -q "'\\\\''" /etc/environment; then
@@ -77,7 +77,7 @@ RESULT=$(ssh -i /tmp/id_test \
     -o UserKnownHostsFile=/dev/null \
     -o LogLevel=ERROR \
     -p 2222 root@127.0.0.1 \
-    'printf "A=%s\nB=%s\nC=%s\n" "$BASELINE_PAM_TEST" "$BASELINE_PAM_APOS" "$BASELINE_PAM_MIXED"')
+    'printf "A=%s\nB=%s\nC=%s\n" "$SAGEMAKER_SSH_PAM_TEST" "$SAGEMAKER_SSH_PAM_APOS" "$SAGEMAKER_SSH_PAM_MIXED"')
 
 echo "SSH saw:"
 echo "$RESULT"

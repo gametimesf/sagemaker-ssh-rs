@@ -4,7 +4,7 @@
 # for the flock to be released, then acquires it.
 #
 # Using the system `flock(1)` command as the holder (rather than a
-# second baseline-ssh daemon) avoids the AWS-credentials dependency:
+# second sagemaker-ssh daemon) avoids the AWS-credentials dependency:
 # the daemon under test cannot actually reach SSM in a bare test
 # container, so it would exit within seconds of acquiring the lock and
 # the contention window would be too short to observe reliably.
@@ -17,7 +17,7 @@ set -euxo pipefail
 apt-get update -qq
 apt-get install -y -qq util-linux openssh-server sudo >/dev/null
 
-baseline-ssh configure
+sagemaker-ssh configure
 mkdir -p /var/run
 
 # Start a holder subshell that:
@@ -33,16 +33,21 @@ mkdir -p /var/run
 # held via fd inheritance would persist as long as the orphaned sleep
 # child kept running, defeating the fast-release behavior the test is
 # checking for.
+# The holder runs as a bash symlink named sagemaker-ssh: the daemon only signals a
+# PID whose /proc/<pid>/comm is its own binary name (a stale PID could be
+# reused by an unrelated process), and comm is the basename of the path
+# execve'd, so a symlink is enough.
+mkdir -p /tmp/holder && ln -sf /bin/bash /tmp/holder/sagemaker-ssh
 rm -f /tmp/holder-ready
-(
-    exec 200>/var/run/baseline-ssh.pid
+/tmp/holder/sagemaker-ssh -c '
+    exec 200>/var/run/sagemaker-ssh.pid
     flock -x 200 || { echo "holder: failed to acquire flock"; exit 1; }
-    echo "$BASHPID" > /var/run/baseline-ssh.pid
+    echo "$$" > /var/run/sagemaker-ssh.pid
     touch /tmp/holder-ready
-    trap 'exit 0' TERM
+    trap "exit 0" TERM
     sleep 300 200>&- &
     wait $!
-) &
+' &
 HOLDER_BASH_PID=$!
 
 # Wait for the holder to be ready before launching the daemon.
@@ -52,7 +57,7 @@ for _ in 1 2 3 4 5 6 7 8 9 10; do
 done
 [ -f /tmp/holder-ready ] || { echo "FAIL: holder never became ready"; exit 1; }
 
-RECORDED_HOLDER=$(cat /var/run/baseline-ssh.pid)
+RECORDED_HOLDER=$(cat /var/run/sagemaker-ssh.pid)
 echo "holder recorded PID: $RECORDED_HOLDER (bash pid: $HOLDER_BASH_PID)"
 [ -n "$RECORDED_HOLDER" ] || { echo "FAIL: holder wrote empty PID"; exit 1; }
 
@@ -62,10 +67,10 @@ echo "holder recorded PID: $RECORDED_HOLDER (bash pid: $HOLDER_BASH_PID)"
 # SIGTERM send.
 #
 # --owner is required — the daemon now resolves the owner after
-# env::save and sshd::start but before SSM activation (an internal ticket). Without
+# env::save and sshd::start but before SSM activation. Without
 # it this test would error at owner resolution and never log the
 # `resolved instance owner` line we grep for below.
-baseline-ssh start --owner "test.user" >/tmp/daemon.log 2>&1 &
+sagemaker-ssh start --owner "test.user" >/tmp/daemon.log 2>&1 &
 DAEMON_PID=$!
 
 SAW_CONTENTION=0
@@ -92,7 +97,7 @@ if [ $SAW_CONTENTION -ne 1 ]; then
     exit 1
 fi
 
-grep -q "sending SIGTERM to previous daemon" /tmp/daemon.log || {
+grep -q "signaling previous daemon" /tmp/daemon.log || {
     echo "FAIL: daemon did not signal the previous holder"
     cat /tmp/daemon.log
     exit 1

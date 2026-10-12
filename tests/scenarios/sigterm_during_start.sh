@@ -1,5 +1,5 @@
 #!/bin/bash
-# Scenario: SIGTERM delivered to `baseline-ssh start` during early
+# Scenario: SIGTERM delivered to `sagemaker-ssh start` during early
 # initialization causes a clean exit (no zombies, no stale lock file)
 # and the daemon does not need to be SIGKILLed.
 #
@@ -13,25 +13,25 @@ set -euxo pipefail
 apt-get update -qq
 apt-get install -y -qq openssh-server sudo >/dev/null
 
-baseline-ssh configure
+sagemaker-ssh configure
 
 # Launch the daemon in background. It will block inside SSM activation
 # because we have no AWS creds. That is fine; we only need the process
 # to be alive when we send SIGTERM.
 #
 # --owner is required — the daemon now resolves the owner before SSM
-# activation (an internal ticket). Without it this test would error at owner
+# activation. Without it this test would error at owner
 # resolution and never reach the SSM-activation select! that the
 # SIGTERM path below is exercising.
-baseline-ssh start --owner "test.user" >/tmp/start.log 2>&1 &
+sagemaker-ssh start --owner "test.user" >/tmp/start.log 2>&1 &
 DAEMON_PID=$!
 
 # Give it a moment to acquire the pidlock and start sshd.
 for _ in 1 2 3 4 5 6 7 8 9 10; do
-    [ -f /var/run/baseline-ssh.pid ] && break
+    [ -f /var/run/sagemaker-ssh.pid ] && break
     sleep 0.5
 done
-[ -f /var/run/baseline-ssh.pid ] || { echo "FAIL: pidlock never created"; cat /tmp/start.log; exit 1; }
+[ -f /var/run/sagemaker-ssh.pid ] || { echo "FAIL: pidlock never created"; cat /tmp/start.log; exit 1; }
 
 # Send SIGTERM. The daemon should exit within a few seconds.
 kill -TERM $DAEMON_PID
@@ -42,10 +42,11 @@ echo "daemon exited with code $EXIT_CODE"
 
 # We expect a non-zero exit because the daemon's run_daemon_inner
 # returns an error on SIGTERM during activation. The important thing is
-# that cleanup ran: pidlock file gone, sshd stopped.
-[ ! -f /var/run/baseline-ssh.pid ] || {
-    echo "FAIL: pidlock file still present after SIGTERM"
-    cat /var/run/baseline-ssh.pid
+# that cleanup ran: the pidlock is free (the file stays on disk by design;
+# flock is the source of truth), sshd stopped.
+flock -n -x /var/run/sagemaker-ssh.pid true || {
+    echo "FAIL: pidlock still held after SIGTERM"
+    cat /var/run/sagemaker-ssh.pid
     exit 1
 }
 

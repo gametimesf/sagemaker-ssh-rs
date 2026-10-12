@@ -1,12 +1,12 @@
 //! SSH owner identity management.
 //!
-//! The owner file records which IAM user owns this SageMaker instance.
+//! The owner file records the owner identifier for this SageMaker instance.
 //! Written by `set-owner` (runs as sagemaker-user), read by `start` (runs
 //! as root via sudo) to set the SSHOwner tag on the SSM managed instance.
 //!
-//! The file lives on EFS (/home/sagemaker-user) so the owner persists across
-//! Studio app restarts. The first-writer-wins semantics prevent accidental
-//! overwrites when the LCC re-runs.
+//! The file lives in the per-space home volume (/home/sagemaker-user) so the
+//! owner persists across Studio app restarts. The first-writer-wins
+//! semantics prevent accidental overwrites when the LCC re-runs.
 
 use std::fs::OpenOptions;
 use std::io::Write;
@@ -14,10 +14,10 @@ use std::io::Write;
 use anyhow::{Context, Result};
 
 /// Path matches sagemaker-ssh-helper's `~/.sm-ssh-owner` for sagemaker-user.
-/// Lives on EFS so it persists across app restarts.
+/// Lives in the per-space home volume so it persists across app restarts.
 pub const OWNER_FILE: &str = "/home/sagemaker-user/.sm-ssh-owner";
 
-/// Write owner identity to a file. Skips if file already exists (EFS persistence).
+/// Write owner identity to a file. Skips if the file already exists.
 /// Uses O_CREAT|O_EXCL for atomic create-or-skip (no TOCTOU race).
 pub fn set(path: &str, user_id: &str) -> Result<()> {
     match OpenOptions::new().write(true).create_new(true).open(path) {

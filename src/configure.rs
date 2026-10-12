@@ -4,9 +4,9 @@
 //! ssm-user, and sets up the authorized_keys directory. All operations are
 //! file writes — no network access, no apt-get, no package installation.
 //!
-//! The `authorized_keys.d/` directory is created for the client-side proxy,
-//! which transfers SSH public keys via SSM RunCommand and aggregates them
-//! into `/etc/ssh/authorized_keys` (the path set in sshd_config).
+//! The `authorized_keys.d/` directory is where laptop-side tooling drops SSH
+//! public keys via SSM RunCommand before rebuilding `/etc/ssh/authorized_keys`
+//! (the path set in sshd_config). See the README's "Connecting" section.
 
 use std::io::Write;
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
@@ -82,16 +82,16 @@ fn write_ssm_user_sudoers() -> Result<()> {
     )
 }
 
-/// Preserve AWS credential env vars through sudo so `sudo baseline-ssh start`
+/// Preserve AWS credential env vars through sudo so `sudo sagemaker-ssh start`
 /// can reach the SageMaker container metadata endpoint.
 ///
-/// SageMaker injects `AWS_CONTAINER_CREDENTIALS_RELATIVE_URI` into the container.
-/// The LCC constructs `AWS_CONTAINER_CREDENTIALS_FULL_URI` from it. Without
+/// SageMaker injects `AWS_CONTAINER_CREDENTIALS_RELATIVE_URI` into the
+/// container; a lifecycle script may also derive the `_FULL_URI` form. Without
 /// `env_keep`, sudo's default `env_reset` strips both, and the AWS SDK in the
 /// daemon has no credentials for SSM activation.
 fn write_env_keep_sudoers() -> Result<()> {
     write_sudoers_validated(
-        "/etc/sudoers.d/baseline-ssh-env-keep",
+        "/etc/sudoers.d/sagemaker-ssh-env-keep",
         "Defaults env_keep += \"AWS_CONTAINER_CREDENTIALS_FULL_URI AWS_CONTAINER_CREDENTIALS_RELATIVE_URI AWS_REGION AWS_DEFAULT_REGION\"\n",
     )
 }
@@ -100,11 +100,11 @@ fn write_env_keep_sudoers() -> Result<()> {
 ///
 /// A malformed sudoers file makes sudo refuse to run, which on SageMaker
 /// containers is unrecoverable without console access. Writing to
-/// `{path}.baseline-ssh.tmp` at mode 0440 (sudo's recommended mode), running
+/// `{path}.sagemaker-ssh.tmp` at mode 0440 (sudo's recommended mode), running
 /// `visudo -cf` against the tempfile, and only renaming into place on success
 /// means a bad configuration never touches the live path.
 fn write_sudoers_validated(path: &str, content: &str) -> Result<()> {
-    let tmp_path = format!("{path}.baseline-ssh.tmp");
+    let tmp_path = format!("{path}.sagemaker-ssh.tmp");
     {
         let mut file = std::fs::OpenOptions::new()
             .write(true)
@@ -139,10 +139,10 @@ fn write_sudoers_validated(path: &str, content: &str) -> Result<()> {
     std::fs::rename(&tmp_path, path).context(format!("failed to rename {tmp_path} to {path}"))
 }
 
-/// Create the directory where the client-side proxy deposits SSH public keys.
+/// Create the directory where laptop-side tooling deposits SSH public keys.
 ///
-/// The proxy transfers keys via SSM RunCommand:
-///   `cat /etc/ssh/authorized_keys.d/* > /etc/ssh/authorized_keys`
+/// A key-upload RunCommand writes one file per key here and rebuilds
+/// `/etc/ssh/authorized_keys` from the directory.
 fn create_authorized_keys_dir() -> Result<()> {
     std::fs::create_dir_all("/etc/ssh/authorized_keys.d")
         .context("failed to create /etc/ssh/authorized_keys.d")
@@ -171,15 +171,14 @@ fn write_marker() -> Result<()> {
 ///   silently yields a 45s tolerance.
 ///
 ///   120s is chosen to sit *above* the client's own tolerance, which is 90s
-///   (`ServerAliveInterval 30` x `ServerAliveCountMax 3`, set in the client's
-///   `internal/ssh.SSHOptions` and its managed `~/.ssh/config` block). The
+///   (a client using `ServerAliveInterval 30` x `ServerAliveCountMax 3`). The
 ///   client must be the side that decides a connection is dead; if sshd gives
 ///   up first, a brief network interruption tears down a session the client
 ///   would have recovered. Raising the client's tolerance requires raising
 ///   this to stay above it.
 /// - `PasswordAuthentication no` — key-only auth, defense in depth
 ///
-/// The marker comment (`# baseline-ssh configuration`) is stripped on re-apply
+/// The marker comment (`# sagemaker-ssh configuration`) is stripped on re-apply
 /// to ensure idempotency.
 pub fn patch_sshd_config(input: &str) -> String {
     let filtered: Vec<&str> = input
@@ -187,7 +186,7 @@ pub fn patch_sshd_config(input: &str) -> String {
         .filter(|line| {
             let trimmed = line.trim_start();
             // Remove our own marker comment for idempotency
-            if trimmed == "# baseline-ssh configuration" {
+            if trimmed == "# sagemaker-ssh configuration" {
                 return false;
             }
             // Preserve all other comments (including commented-out directives)
@@ -206,7 +205,7 @@ pub fn patch_sshd_config(input: &str) -> String {
     let mut result = filtered.join("\n");
     let trimmed = result.trim_end();
     result.truncate(trimmed.len());
-    result.push_str("\n\n# baseline-ssh configuration\n");
+    result.push_str("\n\n# sagemaker-ssh configuration\n");
     result.push_str("PermitRootLogin yes\n");
     result.push_str("AuthorizedKeysFile /etc/ssh/authorized_keys\n");
     result.push_str("ClientAliveInterval 15\n");
@@ -307,14 +306,14 @@ PermitRootLogin no";
     }
 
     /// The server's keepalive tolerance must exceed the client's, so the
-    /// client is the side that decides a connection is dead. the client sets
-    /// `ServerAliveInterval 30` x `ServerAliveCountMax 3` = 90s (see
-    /// `internal/ssh.SSHOptions` and `internal/sshconfig`). If sshd gives up
+    /// client is the side that decides a connection is dead. A client using
+    /// `ServerAliveInterval 30` x `ServerAliveCountMax 3` tolerates 90s of
+    /// silence. If sshd gives up
     /// first, a brief network interruption kills a session the client would
     /// have recovered — which is exactly the mid-session-drop bug this pair
     /// of directives was added to fix.
     ///
-    /// If the client's client tolerance changes, this constant and the emitted
+    /// If the client's tolerance changes, this constant and the emitted
     /// `ClientAliveCountMax` must move with it.
     #[test]
     fn server_keepalive_tolerance_exceeds_client_tolerance() {
@@ -467,7 +466,7 @@ PermitRootLogin no";
             suffix in r"[a-zA-Z0-9 \t]{0,80}",
         ) {
             // Skip if the random comment text would collide with our marker.
-            proptest::prop_assume!(comment.trim() != "baseline-ssh configuration");
+            proptest::prop_assume!(comment.trim() != "sagemaker-ssh configuration");
             let comment_line = format!("# {}", comment.trim());
             let input = format!("{prefix}\n{comment_line}\n{suffix}");
             let result = patch_sshd_config(&input);

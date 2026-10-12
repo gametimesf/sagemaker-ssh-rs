@@ -24,7 +24,7 @@ set -euxo pipefail
 apt-get update -qq
 apt-get install -y -qq openssh-server sudo >/dev/null
 
-baseline-ssh configure
+sagemaker-ssh configure
 
 # Interpose on the daemon's `service ssh start` child to capture the
 # exact environment the daemon spawned it with.
@@ -39,7 +39,7 @@ chmod +x /usr/sbin/service
 # Launch with START_SSH=true, as the LCC does. The daemon starts sshd,
 # then fails at SSM activation (no credentials) and exits on its own;
 # the captured env file outlives it either way.
-START_SSH=true baseline-ssh start --owner "test.user" >/tmp/start.log 2>&1 &
+START_SSH=true sagemaker-ssh start --owner "test.user" >/tmp/start.log 2>&1 &
 DAEMON_PID=$!
 
 for _ in $(seq 1 20); do
