@@ -11,13 +11,22 @@
 set -euxo pipefail
 
 apt-get update -qq
-apt-get install -y -qq openssh-server sudo >/dev/null
+apt-get install -y -qq openssh-server sudo netcat-openbsd >/dev/null
 
 sagemaker-ssh configure
 
-# Launch the daemon in background. It will block inside SSM activation
-# because we have no AWS creds. That is fine; we only need the process
-# to be alive when we send SIGTERM.
+# Make SSM activation block instead of failing fast. With no credentials the
+# daemon exits within a second on a runner that has no IMDS, before the steps
+# below get to act. Static placeholder credentials plus an endpoint that
+# accepts the connection and never answers keep the daemon inside the
+# activation call for the SDK's 20 s operation timeout.
+nc -lk 127.0.0.1 9999 >/dev/null 2>&1 &
+export AWS_ACCESS_KEY_ID=placeholder AWS_SECRET_ACCESS_KEY=placeholder
+export AWS_REGION=us-west-2 AWS_ENDPOINT_URL=http://127.0.0.1:9999
+
+# Launch the daemon in background. It blocks inside SSM activation (see
+# the endpoint above); we only need the process to be alive when we send
+# SIGTERM.
 #
 # --owner is required — the daemon now resolves the owner before SSM
 # activation. Without it this test would error at owner
@@ -34,7 +43,11 @@ done
 [ -f /var/run/sagemaker-ssh.pid ] || { echo "FAIL: pidlock never created"; cat /tmp/start.log; exit 1; }
 
 # Send SIGTERM. The daemon should exit within a few seconds.
-kill -TERM $DAEMON_PID
+kill -TERM $DAEMON_PID || {
+    echo "FAIL: daemon exited before SIGTERM was sent"
+    cat /tmp/start.log
+    exit 1
+}
 
 EXIT_CODE=0
 wait $DAEMON_PID || EXIT_CODE=$?

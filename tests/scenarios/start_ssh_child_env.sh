@@ -22,16 +22,26 @@
 set -euxo pipefail
 
 apt-get update -qq
-apt-get install -y -qq openssh-server sudo >/dev/null
+apt-get install -y -qq openssh-server sudo netcat-openbsd >/dev/null
 
 sagemaker-ssh configure
 
-# Interpose on the daemon's `service ssh start` child to capture the
-# exact environment the daemon spawned it with.
+# Make SSM activation block instead of failing fast. With no credentials the
+# daemon exits within a second on a runner that has no IMDS, before the steps
+# below get to act. Static placeholder credentials plus an endpoint that
+# accepts the connection and never answers keep the daemon inside the
+# activation call for the SDK's 20 s operation timeout.
+nc -lk 127.0.0.1 9999 >/dev/null 2>&1 &
+export AWS_ACCESS_KEY_ID=placeholder AWS_SECRET_ACCESS_KEY=placeholder
+export AWS_REGION=us-west-2 AWS_ENDPOINT_URL=http://127.0.0.1:9999
+
+# Interpose on the daemon's `service` children to capture the exact
+# environment the daemon spawned them with. Append, and assert on the
+# first record: the first call is `service ssh start`.
 mv /usr/sbin/service /usr/sbin/service.real
 cat > /usr/sbin/service <<'EOF'
 #!/bin/bash
-env > /tmp/service-child-env
+{ echo "--- service $*"; env; } >> /tmp/service-child-env
 exec /usr/sbin/service.real "$@"
 EOF
 chmod +x /usr/sbin/service
@@ -52,12 +62,18 @@ done
     exit 1
 }
 
-grep -q "^START_SSH=false$" /tmp/service-child-env || {
-    echo "FAIL: spawned child did not inherit START_SSH=false; environ was:"
+FIRST=$(awk 'NR>1 && /^--- service/ {exit} {print}' /tmp/service-child-env)
+grep -q "^--- service ssh start$" <<<"$FIRST" || {
+    echo "FAIL: first service call was not 'ssh start'; captured:"
     cat /tmp/service-child-env
     exit 1
 }
-if grep -q "^START_SSH=true$" /tmp/service-child-env; then
+grep -q "^START_SSH=false$" <<<"$FIRST" || {
+    echo "FAIL: spawned child did not inherit START_SSH=false; environ was:"
+    echo "$FIRST"
+    exit 1
+}
+if grep -q "^START_SSH=true$" <<<"$FIRST"; then
     echo "FAIL: spawned child inherited the launcher's START_SSH=true"
     exit 1
 fi
