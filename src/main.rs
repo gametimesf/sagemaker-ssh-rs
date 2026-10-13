@@ -58,7 +58,8 @@ enum Commands {
         /// Owner identifier written to the SSHOwner tag (e.g. "jane.doe")
         user_id: String,
     },
-    /// Start sshd + SSM agent (blocks until signal)
+    /// Start sshd + SSM agent (blocks until signal). Region comes from
+    /// AWS_REGION, then AWS_DEFAULT_REGION, then us-west-2 with a warning.
     Start {
         /// Owner identifier to tag the SSM activation with (free-form string,
         /// e.g. "jane.doe"). Overrides the file at
@@ -70,12 +71,15 @@ enum Commands {
         owner: Option<String>,
         /// Redirect daemon stdout/stderr to PID 1 stdout after sudo/root
         /// elevation so container log shipping can pick up runtime failures.
+        /// If the runtime denies /proc/1/fd/1, log a warning and keep the
+        /// inherited streams.
         #[arg(long)]
         log_to_container_stdout: bool,
     },
     /// Stop sshd + SSM agent
     Stop,
-    /// Check daemon health (exit 0 = healthy, exit 1 = degraded)
+    /// Check daemon health (exit 0 = healthy, exit 1 = degraded); prints the
+    /// managed instance id when registered
     Status,
 }
 

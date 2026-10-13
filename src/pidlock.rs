@@ -42,10 +42,11 @@ use nix::unistd::Pid;
 pub const PID_FILE: &str = "/var/run/sagemaker-ssh.pid";
 
 /// How long `acquire` waits for a live previous daemon to exit after SIGTERM
-/// before escalating to SIGKILL. A replacement `start` uses this; `stop`
-/// passes a longer budget through `acquire_within` so it never kills a
-/// daemon that is still inside its own agent shutdown wait.
-pub const DEFAULT_GRACE: Duration = Duration::from_secs(5);
+/// before escalating to SIGKILL. A replacement `start` and `stop` both use
+/// it, so neither kills a daemon that is still inside its own agent shutdown
+/// wait; `agent::stop_grace_exceeds_daemon_shutdown_budget` pins it above
+/// the daemon's worst case.
+pub const DEFAULT_GRACE: Duration = Duration::from_secs(25);
 
 /// This daemon's process name as the kernel reports it in `/proc/<pid>/comm`
 /// (the binary basename; well under the 15-byte limit).

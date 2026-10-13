@@ -49,7 +49,7 @@ const AGENT_REAP_GRACE: Duration = Duration::from_secs(2);
 /// 30 s registration-settle wait in `run_daemon_inner` exceeds this on
 /// purpose: a `stop` during registration SIGKILLs the daemon, and `stop`'s
 /// own agent stop and deregistration cover that case.
-const STOP_GRACE: Duration = Duration::from_secs(25);
+const STOP_GRACE: Duration = pidlock::DEFAULT_GRACE;
 
 /// How long to wait for an orphaned SSM agent to exit on SIGTERM before
 /// SIGKILL. The agent normally exits well under a second.
