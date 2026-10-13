@@ -39,9 +39,15 @@ fn start_command() -> std::process::Command {
 /// Must not fail the shutdown sequence.
 pub fn stop() {
     tracing::debug!("stopping sshd");
-    let _ = std::process::Command::new("service")
-        .args(["ssh", "stop"])
-        .status();
+    let _ = stop_command().status();
+}
+
+/// Command that stops sshd. `START_SSH=false` is pinned for the same reason
+/// as in `start_command`: no child of the daemon carries the launcher's value.
+fn stop_command() -> std::process::Command {
+    let mut cmd = std::process::Command::new("service");
+    cmd.args(["ssh", "stop"]).env("START_SSH", "false");
+    cmd
 }
 
 #[cfg(test)]

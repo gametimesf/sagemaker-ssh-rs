@@ -24,9 +24,11 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: rustsec/audit-check@v2
-        with:
-          token: ${{ secrets.GITHUB_TOKEN }}
+      - uses: Swatinem/rust-cache@v2
+      # --locked keeps cargo-audit on its own lockfile; a fresh resolve can
+      # pull a dependency that needs a newer compiler than the pinned toolchain.
+      - run: cargo install cargo-audit --locked
+      - run: cargo audit
 
   public-source:
     runs-on: ubuntu-latest
@@ -35,9 +37,12 @@ jobs:
         with:
           fetch-depth: 0
       - run: ./scripts/check-public-source.sh
-      - uses: gitleaks/gitleaks-action@v2
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      # The gitleaks GitHub Action needs a paid license for organizations;
+      # the CLI image does the same scan over the full history for free.
+      - run: >-
+          docker run --rm -v "$GITHUB_WORKSPACE:/repo"
+          ghcr.io/gitleaks/gitleaks:v8.24.3
+          git /repo --no-banner --redact --exit-code 1
 
   image:
     # The canonical Dockerfile must build on every change; release reuses it.
