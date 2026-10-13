@@ -5,10 +5,10 @@
 [![Container image](https://img.shields.io/badge/ghcr.io-sagemaker--ssh--rs-blue?logo=docker)](https://github.com/gametimesf/sagemaker-ssh-rs/pkgs/container/sagemaker-ssh-rs)
 [![License: MIT](https://img.shields.io/github/license/gametimesf/sagemaker-ssh-rs)](LICENSE)
 [![Rust 1.89+](https://img.shields.io/badge/rust-1.89%2B-orange?logo=rust)](rust-toolchain.toml)
-[![Binary size](https://img.shields.io/badge/binary-static%20musl%2C%20%3C10%20MB-lightgrey)](#install)
+[![Binary size](https://img.shields.io/badge/binary-static%20musl%2C%20~7%20MB-lightgrey)](#1-add-the-binary-to-your-studio-image)
 
 SSH into your own SageMaker Studio container through AWS Systems Manager
-Session Manager, from one static binary.
+Session Manager, from one static binary of about 7 MB.
 
 `sagemaker-ssh` is a Rust reimplementation of the **container-side daemon** of
 [SageMaker SSH Helper](https://github.com/aws-samples/sagemaker-ssh-helper).
