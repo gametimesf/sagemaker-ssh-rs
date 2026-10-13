@@ -10,23 +10,20 @@
 SSH into your own SageMaker Studio container through AWS Systems Manager
 Session Manager, from one static x86_64 binary of about 7 MB.
 
-`sagemaker-ssh` is a Rust reimplementation of the **container-side daemon** of
-[SageMaker SSH Helper](https://github.com/aws-samples/sagemaker-ssh-helper).
-The daemon configures `sshd` and registers the container as an SSM managed
-instance tagged with its owner. It runs the SSM agent in the foreground and
-deregisters the instance at shutdown. Configuration makes no network calls, and
-nothing is installed at runtime, so a notebook start cannot fail on a package
-mirror.
+A Rust reimplementation of the **container-side daemon** of
+[SageMaker SSH Helper](https://github.com/aws-samples/sagemaker-ssh-helper):
+it configures `sshd`, registers the container as an SSM managed instance
+tagged with its owner, runs the SSM agent in the foreground, and deregisters
+at shutdown. No network calls at configure time. Nothing installed at runtime.
 
-The daemon runs as root and enables key-only root login. The entire access
-boundary is IAM `ssm:StartSession` plus the keys you install. Use the daemon
-in single-developer Studio containers only.
+It runs as root with key-only root login. The access boundary is IAM
+`ssm:StartSession` plus the keys you install. Single-developer containers
+only.
 
 ## What it does
 
-One binary replaces the scripts that SageMaker SSH Helper runs inside a Studio
-container. The on-disk contract is the same, so images and tooling built for
-the helper keep working.
+One binary replaces the helper's container-side scripts. The on-disk contract
+is the same, so images and tooling built for the helper keep working.
 
 | SageMaker SSH Helper (container side) | `sagemaker-ssh` |
 |---|---|
@@ -36,16 +33,14 @@ the helper keep working.
 | `sm-ssh-ide start` / `stop` / `status` | `start` / `stop` / `status` |
 | Owner file, marker file, the five `SSH*` tags | Unchanged |
 
-- **No package manager at runtime.** `configure` patches `sshd_config` and
-  writes config files. `configure` does not run `apt-get` or `pip`.
-- **No AWS CLI.** The daemon talks to SSM, STS, and SageMaker through the AWS
-  SDK for Rust.
-- **Bounded shutdown.** On `SIGTERM`, `SIGINT`, or `stop`, the daemon stops
-  the agent, deregisters the instance, and stops `sshd`, in that order. Each
-  step has a time limit. A registration left by a daemon that died without
-  cleanup is deregistered at the next start.
-- **Environment propagation.** SSH sessions inherit the AWS credentials and
-  variables the daemon started with, through `/etc/environment` at mode 0600.
+- **No package manager at runtime.** `configure` patches `sshd_config`; no
+  `apt-get`, no `pip`.
+- **No AWS CLI.** SSM, STS, and SageMaker through the AWS SDK for Rust.
+- **Bounded shutdown.** On `SIGTERM`, `SIGINT`, or `stop`: agent, then
+  deregistration, then `sshd`, each with a time limit. A registration left by
+  a dead daemon is deregistered at the next start.
+- **Environment propagation.** SSH sessions inherit the variables the daemon
+  started with, through `/etc/environment` at mode 0600.
 
 ## What it does not do
 
@@ -58,9 +53,6 @@ the helper keep working.
 | Multi-user containers, arm64 images | Out of scope. See [SECURITY.md](SECURITY.md) for the trust model |
 
 ## How it works
-
-The daemon is the only long-running process. `sshd` and `amazon-ssm-agent`
-are its children.
 
 ```mermaid
 sequenceDiagram
@@ -83,8 +75,8 @@ sequenceDiagram
     Note over D,A: The daemon blocks here until a signal arrives
 ```
 
-A developer connects with the standard `ssh` client and an SSM
-`ProxyCommand`. Only outbound HTTPS leaves the container.
+Developers connect with plain `ssh` and an SSM `ProxyCommand`. Only outbound
+HTTPS leaves the container.
 
 ```mermaid
 flowchart LR
@@ -97,14 +89,11 @@ flowchart LR
     end
 ```
 
-Shutdown is bounded: agent `SIGTERM` with a 10 s wait, deregistration within
-8 s, `sshd` stop, exit 0. `stop` waits 25 s for a live daemon before
-`SIGKILL`. A typical clean stop in Studio takes 7 s.
+Shutdown: agent `SIGTERM` (10 s), deregistration (8 s), `sshd` stop, exit 0.
+`stop` waits 25 s for a live daemon before `SIGKILL`. A clean stop in Studio
+takes about 7 s.
 
 ## Quick start
-
-Four steps: put the binary in the image, start it from a lifecycle script,
-grant IAM, connect.
 
 ### 1. Add the binary to your Studio image
 
@@ -129,8 +118,7 @@ sha256sum -c sagemaker-ssh-x86_64-unknown-linux-musl.tar.gz.sha256
 tar xzf sagemaker-ssh-x86_64-unknown-linux-musl.tar.gz
 ```
 
-The image must contain these packages at build time. The daemon never installs
-packages.
+The image must already contain:
 
 | Package | Why |
 |---|---|
@@ -146,9 +134,9 @@ file through `pam_env` in `/etc/pam.d/sshd`.
 
 ### 2. Start it from a lifecycle configuration script
 
-SageMaker Studio runs a [lifecycle configuration](https://docs.aws.amazon.com/sagemaker/latest/dg/studio-lcc.html)
-script as `sagemaker-user` each time an app starts. Create this script and
-attach it to the domain or the user profile:
+Studio runs a [lifecycle configuration](https://docs.aws.amazon.com/sagemaker/latest/dg/studio-lcc.html)
+script as `sagemaker-user` at each app start. Attach this one to the domain or
+the user profile:
 
 ```bash
 # Who owns this container. Any stable, unique string works. The user profile
@@ -166,14 +154,12 @@ aws sagemaker create-studio-lifecycle-config \
   --studio-lifecycle-config-content "$(base64 -w0 lcc.sh)"
 ```
 
-Pass `--owner` from the script. The value becomes the `SSHOwner` tag, which is
-how you find your container later.
+`--owner` becomes the `SSHOwner` tag, which is how you find your container.
 
-**Make the entrypoint call `stop` at shutdown.** A daemon started from a
-lifecycle script is not PID 1, so SageMaker's stop signal does not reach the
-daemon. Without the call, each container stop leaves a stale managed instance
-behind. In a custom image, the `ENTRYPOINT` runs as `sagemaker-user`; make it
-trap the signal:
+**Make the entrypoint call `stop` at shutdown.** The daemon is not PID 1, so
+Studio's stop signal never reaches it, and each stop would leave a stale
+managed instance behind. The `ENTRYPOINT` runs as `sagemaker-user`; trap the
+signal there:
 
 ```bash
 child_pid=""
@@ -185,8 +171,8 @@ wait "$child_pid"
 
 ### 3. Grant IAM
 
-The SageMaker execution role needs two kinds of permission: what the daemon
-calls, and what `amazon-ssm-agent` calls after registration.
+The execution role needs what the daemon calls and what the agent calls after
+registration:
 
 ```json
 {
@@ -229,8 +215,8 @@ calls, and what `amazon-ssm-agent` calls after registration.
 }
 ```
 
-The agent assumes the same role through the activation, so the role's trust
-policy must also allow SSM:
+The agent assumes the same role through the activation, so the trust policy
+must allow SSM:
 
 ```json
 {
@@ -240,21 +226,18 @@ policy must also allow SSM:
 }
 ```
 
-Add `sagemaker:DescribeDomain` only if `resource-metadata.json` in your image
-has no `ExecutionRoleArn`; the daemon then falls back to the domain's default
-execution role.
+Add `sagemaker:DescribeDomain` only if your image's `resource-metadata.json`
+has no `ExecutionRoleArn`; the daemon then uses the domain's default role.
 
-Developers need three permissions. `ssm:DescribeInstanceInformation` finds
-their instance. `ssm:StartSession` on that instance opens the session.
-`ssm:SendCommand` on the instance and on the `AWS-RunShellScript` document
-does the key upload below.
-Add a `ssm:resourceTag/SSHOwner` condition to `StartSession` and `SendCommand`.
-Each person then reaches only their own container.
+Developers need `ssm:DescribeInstanceInformation`, `ssm:StartSession` on
+their instance, and `ssm:SendCommand` on the instance and the
+`AWS-RunShellScript` document for the key upload. Scope `StartSession` and
+`SendCommand` with a `ssm:resourceTag/SSHOwner` condition so that each person
+reaches only their own container.
 
 ### 4. Connect
 
-Find the live instance for an owner, install your public key once, and open a
-session:
+Find your instance, install your key once, connect:
 
 ```sh
 OWNER=jane.doe
@@ -273,7 +256,7 @@ ssh -o ProxyCommand="aws ssm start-session --target %h --document-name AWS-Start
     root@"$INSTANCE_ID"
 ```
 
-For an IDE, put the same `ProxyCommand` in `~/.ssh/config`:
+For an IDE, the same `ProxyCommand` in `~/.ssh/config`:
 
 ```
 Host mi-*
@@ -283,31 +266,27 @@ Host mi-*
 
 ## Reference
 
-`configure`, `start`, and `stop` run as root; `set-owner` runs as
-`sagemaker-user`; `status` runs as anyone. `sagemaker-ssh <command> --help`
-documents each flag.
+`configure`, `start`, and `stop` run as root; `set-owner` as
+`sagemaker-user`; `status` as anyone. `--help` documents each flag.
 
-In Studio, the daemon's log lines land in the app's `LifecycleConfigOnStart`
-CloudWatch stream, and `stop`'s lines in the app's default stream. Every line
-carries structured fields for CloudWatch Logs Insights:
+In Studio, the daemon logs to the app's `LifecycleConfigOnStart` CloudWatch
+stream and `stop` to the app's default stream, with structured fields:
 
 ```
 2026-04-16T19:35:16.102Z  INFO resolved instance owner owner="jane.doe" source="cli_flag"
 2026-04-16T19:35:18.077Z  INFO SSM activation created activation_id="abc-123"
 ```
 
-[docs/reference.md](docs/reference.md) has the tags on the managed instance,
-the `sshd` directives and the keepalive rule, environment propagation under
-`sudo`, the shutdown budget, and the failure cases the daemon handles.
+[docs/reference.md](docs/reference.md): tags, `sshd` directives, environment
+propagation under `sudo`, shutdown budget, failure cases.
 
 ## Why we rewrote it
 
-SageMaker SSH Helper ran in production at [Gametime](https://gametime.co) for
-a long time. Two of its design choices became incidents. The helper installs
-`openssh-server` with `apt-get` at each container start, so a package-mirror
-outage broke every notebook start for hours. The helper's daemon is Python
-inside a venv, and on a CPU-saturated notebook it stopped answering SSH.
-Measured on the first production rollout, same base image before and after:
+Two of the helper's design choices became incidents at
+[Gametime](https://gametime.co): `apt-get install openssh-server` at each
+container start, so a package-mirror outage broke every notebook start for
+hours; and a Python daemon that stopped answering SSH on a CPU-saturated
+notebook. First production rollout, same base image before and after:
 
 | | Before | After |
 |---|---|---|
@@ -327,22 +306,19 @@ Measured on the first production rollout, same base image before and after:
 
 ## Development
 
-`make test`, `make lint`, `make container-test`, and `make image` are the
-targets CI runs. See [CONTRIBUTING.md](CONTRIBUTING.md) for the pull request
-checklist and [AGENTS.md](AGENTS.md) for the layout and the invariants that
-have tests.
+`make test lint container-test image` is what CI runs. See
+[CONTRIBUTING.md](CONTRIBUTING.md) and [AGENTS.md](AGENTS.md).
 
 ## Security
 
-Read [SECURITY.md](SECURITY.md). The daemon runs as root and enables root
-login over key-only `sshd`. The entire access boundary is IAM
-`ssm:StartSession` plus the keys you install. Run the daemon only in a
-single-developer container.
+Root daemon, key-only root login, IAM `ssm:StartSession` plus your keys as
+the whole boundary. Details and the operator checklist in
+[SECURITY.md](SECURITY.md).
 
 ## License and credits
 
 [MIT](LICENSE). Copyright Gametime United, Inc.
 
-The container-side contract, tag names, and file paths come from
+The on-disk contract and tag names come from
 [SageMaker SSH Helper](https://github.com/aws-samples/sagemaker-ssh-helper)
 (MIT-0), so that the two can coexist.
