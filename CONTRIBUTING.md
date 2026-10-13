@@ -5,20 +5,17 @@ Thanks for your interest.
 ## Development
 
 ```sh
-cargo test
-cargo clippy --all-targets -- -D warnings
-cargo fmt --check
+make test lint          # cargo test --locked, fmt --check, clippy -D warnings
+make container-test     # Docker: real sshd, flock, signals, pam_env
 ```
 
-Container integration tests need Docker:
+The container tests build the musl binary in a Rust container, build a small
+Ubuntu test image with a `sagemaker-user` account, and run every subcommand
+inside it. Set `SAGEMAKER_SSH_IMAGE` to test against your own base image
+instead.
 
-```sh
-./tests/container.sh
-```
-
-They build the musl binary in a Rust container, build a small Ubuntu test
-image with a `sagemaker-user` account, and run every subcommand inside it.
-Set `SAGEMAKER_SSH_IMAGE` to test against your own base image instead.
+[AGENTS.md](AGENTS.md) has the module layout, the invariants with tests, and
+the release mechanics.
 
 ## Pull requests
 

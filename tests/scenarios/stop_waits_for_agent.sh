@@ -1,14 +1,15 @@
 #!/bin/bash
 # Scenario: `sagemaker-ssh stop` against a live daemon whose own shutdown takes
-# several seconds waits for it instead of SIGKILLing it at the replacement
-# grace of 5 s, then stops an SSM agent that outlived the daemon BEFORE it
-# attempts deregistration, and finishes inside the shutdown budget.
+# several seconds waits for it instead of SIGKILLing it after a short grace,
+# then stops an SSM agent that outlived the daemon BEFORE it attempts
+# deregistration, and finishes inside the shutdown budget.
 #
 # Two fakes stand in for the real processes, since AWS is unreachable here
 # and the agent is not installed:
 #   - the daemon is a bash symlink named sagemaker-ssh (the daemon only signals a
 #     PID whose /proc/<pid>/comm is its own binary name) that takes 7 s to
-#     exit on SIGTERM, longer than a replacement start's 5 s grace;
+#     exit on SIGTERM, longer than the 5 s grace an earlier release gave a
+#     replaced daemon;
 #   - the agent is a bash symlink named amazon-ssm-agent (comm is the
 #     basename of the path execve'd, which the kernel truncates to the
 #     15-byte amazon-ssm-agen the daemon matches; a shebang script would
