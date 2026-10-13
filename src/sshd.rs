@@ -63,4 +63,14 @@ mod tests {
             .and_then(|(_, v)| v);
         assert_eq!(start_ssh, Some(std::ffi::OsStr::new("false")));
     }
+
+    #[test]
+    fn stop_command_pins_start_ssh_false() {
+        let cmd = stop_command();
+        let start_ssh = cmd
+            .get_envs()
+            .find(|(k, _)| *k == std::ffi::OsStr::new("START_SSH"))
+            .and_then(|(_, v)| v);
+        assert_eq!(start_ssh, Some(std::ffi::OsStr::new("false")));
+    }
 }
