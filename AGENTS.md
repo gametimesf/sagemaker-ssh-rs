@@ -91,8 +91,8 @@ its `.sha256` to the GitHub Release, and pushes
 `/sagemaker-ssh`). No `latest` tag is published on purpose. Bump the pinned
 tag in the README `FROM` line and tarball snippet after each release.
 
-Two gotchas: the release PR is opened with `GITHUB_TOKEN`, so `ci.yml` does
-not run on it (the release workflow runs `cargo test` itself before
-building); and a GHCR package is private on first push, so flip it to public
-in the package settings once after the first release or the `FROM` line in
-the README will fail.
+Two gotchas: the `build-and-publish` job compiles the image but does not
+re-run the test suite — `cargo test` coverage comes from `ci.yml` on the
+release PR and on the merge push to main; and a GHCR package is private on
+first push, so flip it to public in the package settings once after the
+first release or the `FROM` line in the README will fail.
