@@ -250,7 +250,7 @@ mod tests {
     #[test]
     fn build_ssm_tags_preserves_values() {
         let tags = build_ssm_tags(
-            "jacob.beaudin",
+            "jane.doe",
             "AROA:session",
             "1713300000",
             "default",
@@ -265,7 +265,7 @@ mod tests {
                 .unwrap_or_default()
         };
 
-        assert_eq!(find_value("SSHOwner"), "jacob.beaudin");
+        assert_eq!(find_value("SSHOwner"), "jane.doe");
         assert_eq!(find_value("SSHTimestamp"), "1713300000");
         assert_eq!(find_value("SSHResourceName"), "default");
     }
