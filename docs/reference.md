@@ -23,12 +23,20 @@ their own container; the rest exist for audit and filtering.
 `/etc/ssh/sshd_config` and appends:
 
 ```
-PermitRootLogin yes                          # SSM sessions arrive as root
+PermitRootLogin prohibit-password            # SSM sessions arrive as root, key-only
 AuthorizedKeysFile /etc/ssh/authorized_keys  # centralized key management
 ClientAliveInterval 15                       # probe every 15 s
 ClientAliveCountMax 8                        # give up after 8 misses (120 s)
 PasswordAuthentication no                    # key-only auth
+AuthenticationMethods publickey              # only pubkey can succeed, on any path
 ```
+
+`configure` also strips `KbdInteractiveAuthentication` and its legacy alias
+`ChallengeResponseAuthentication`: a base image that ships either one enabled
+would otherwise allow password auth through PAM despite
+`PasswordAuthentication no`. Neither is re-emitted — the modern name is a
+syntax error on pre-8.7 sshd, and `AuthenticationMethods publickey` covers
+both without a version dependency.
 
 The 120 s server tolerance sits above a client that runs
 `ServerAliveInterval 30` with `ServerAliveCountMax 3` (90 s). The client must

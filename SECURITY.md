@@ -12,10 +12,14 @@ public issue.
 container. Know what it does before you run it:
 
 - `configure` and `start` run as root (via `sudo` from the lifecycle script).
-- It sets `PermitRootLogin yes` and `PasswordAuthentication no` in
-  `sshd_config`. SSM Session Manager sessions arrive as root; key-only auth is
-  the only authentication sshd performs.
+- It sets `PermitRootLogin prohibit-password`, `PasswordAuthentication no`,
+  and `AuthenticationMethods publickey` in `sshd_config`. SSM Session Manager
+  sessions arrive as root; key-only auth is the only authentication sshd
+  performs.
 - It grants `ssm-user` passwordless sudo, which SSM Session Manager requires.
+- It sets `ShareCreds` in the SSM agent config, so sessions share the
+  container's execution-role credentials. An SSH session has the same AWS
+  permissions as the container itself.
 - It writes the container's boot-time environment, including any credentials
   and tokens the platform injected, to `/etc/environment` at mode 0600 so
   SSH sessions see the same variables. Anyone who can log in over SSH is root

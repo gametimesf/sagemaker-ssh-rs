@@ -98,7 +98,7 @@ run_test "configure: writes sshd_config directives" \
     docker_run_root "$IMAGE" -c '
         apt-get update -qq && apt-get install -y -qq openssh-server >/dev/null 2>&1
         sagemaker-ssh configure
-        grep -q "PermitRootLogin yes" /etc/ssh/sshd_config
+        grep -q "PermitRootLogin prohibit-password" /etc/ssh/sshd_config
         grep -q "AuthorizedKeysFile /etc/ssh/authorized_keys" /etc/ssh/sshd_config
         grep -q "ClientAliveInterval 15" /etc/ssh/sshd_config
         grep -q "PasswordAuthentication no" /etc/ssh/sshd_config
@@ -205,8 +205,8 @@ EOF
 
 run_test "set-owner: writes owner as sagemaker-user" \
     docker_run "$IMAGE" -c '
-        sagemaker-ssh set-owner "jacob.beaudin"
-        test "$(cat /home/sagemaker-user/.sm-ssh-owner)" = "jacob.beaudin"
+        sagemaker-ssh set-owner "test.user"
+        test "$(cat /home/sagemaker-user/.sm-ssh-owner)" = "test.user"
     '
 
 run_test "set-owner: idempotent (preserves first writer)" \

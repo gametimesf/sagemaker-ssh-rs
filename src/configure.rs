@@ -163,7 +163,9 @@ fn write_marker() -> Result<()> {
 /// directives we manage, then append our hardened block at the end.
 ///
 /// Directives set:
-/// - `PermitRootLogin yes` — required because SSM agent connects as root
+/// - `PermitRootLogin prohibit-password` — SSM sessions arrive as root, and
+///   root may authenticate by key only, even if another directive re-enables
+///   password or keyboard-interactive auth
 /// - `AuthorizedKeysFile /etc/ssh/authorized_keys` — centralized key management
 /// - `ClientAliveInterval 15` + `ClientAliveCountMax 8` — probe every 15s, give
 ///   up after 8 unanswered probes (120s). These two are a pair and must be read
@@ -177,6 +179,14 @@ fn write_marker() -> Result<()> {
 ///   would have recovered. Raising the client's tolerance requires raising
 ///   this to stay above it.
 /// - `PasswordAuthentication no` — key-only auth, defense in depth
+/// - `AuthenticationMethods publickey` — only pubkey auth can succeed, on any
+///   path. A base image that ships `KbdInteractiveAuthentication yes` or the
+///   legacy `ChallengeResponseAuthentication yes` would otherwise still allow
+///   password auth through PAM despite `PasswordAuthentication no`. Both names
+///   are stripped above; neither is re-emitted, because the post-8.7 name
+///   (`KbdInteractiveAuthentication`) is a syntax error on older sshd and the
+///   pre-8.7 name only marks the same option deprecated — `AuthenticationMethods`
+///   covers both without a version dependency.
 ///
 /// The marker comment (`# sagemaker-ssh configuration`) is stripped on re-apply
 /// to ensure idempotency.
@@ -199,6 +209,11 @@ pub fn patch_sshd_config(input: &str) -> String {
                 && !trimmed.starts_with("ClientAliveInterval")
                 && !trimmed.starts_with("ClientAliveCountMax")
                 && !trimmed.starts_with("PasswordAuthentication")
+                && !trimmed.starts_with("AuthenticationMethods")
+                // Keyboard-interactive under both its names; a `yes` here
+                // would allow password auth through PAM.
+                && !trimmed.starts_with("KbdInteractiveAuthentication")
+                && !trimmed.starts_with("ChallengeResponseAuthentication")
         })
         .collect();
 
@@ -206,11 +221,12 @@ pub fn patch_sshd_config(input: &str) -> String {
     let trimmed = result.trim_end();
     result.truncate(trimmed.len());
     result.push_str("\n\n# sagemaker-ssh configuration\n");
-    result.push_str("PermitRootLogin yes\n");
+    result.push_str("PermitRootLogin prohibit-password\n");
     result.push_str("AuthorizedKeysFile /etc/ssh/authorized_keys\n");
     result.push_str("ClientAliveInterval 15\n");
     result.push_str("ClientAliveCountMax 8\n");
     result.push_str("PasswordAuthentication no\n");
+    result.push_str("AuthenticationMethods publickey\n");
     result
 }
 
@@ -228,6 +244,9 @@ AuthorizedKeysFile .ssh/authorized_keys
 ClientAliveInterval 0
 ClientAliveCountMax 1
 PasswordAuthentication yes
+KbdInteractiveAuthentication yes
+ChallengeResponseAuthentication yes
+AuthenticationMethods password
 UsePAM yes";
 
         let result = patch_sshd_config(input);
@@ -237,12 +256,16 @@ UsePAM yes";
         assert!(!result.contains("ClientAliveInterval 0"));
         assert!(!result.contains("ClientAliveCountMax 1"));
         assert!(!result.contains("PasswordAuthentication yes"));
+        assert!(!result.contains("KbdInteractiveAuthentication yes"));
+        assert!(!result.contains("ChallengeResponseAuthentication yes"));
+        assert!(!result.contains("AuthenticationMethods password"));
 
-        assert!(result.contains("PermitRootLogin yes"));
+        assert!(result.contains("PermitRootLogin prohibit-password"));
         assert!(result.contains("AuthorizedKeysFile /etc/ssh/authorized_keys"));
         assert!(result.contains("ClientAliveInterval 15"));
         assert!(result.contains("ClientAliveCountMax 8"));
         assert!(result.contains("PasswordAuthentication no"));
+        assert!(result.contains("AuthenticationMethods publickey"));
 
         assert!(result.contains("Port 22"));
         assert!(result.contains("UsePAM yes"));
@@ -259,7 +282,7 @@ PermitRootLogin no";
         assert!(result.contains("# PermitRootLogin no"));
         assert!(result.contains("#AuthorizedKeysFile .ssh/authorized_keys"));
         assert!(!result.contains("\nPermitRootLogin no"));
-        assert!(result.contains("PermitRootLogin yes"));
+        assert!(result.contains("PermitRootLogin prohibit-password"));
     }
 
     #[test]
@@ -276,11 +299,12 @@ PermitRootLogin no";
     #[test]
     fn patch_handles_empty_config() {
         let result = patch_sshd_config("");
-        assert!(result.contains("PermitRootLogin yes"));
+        assert!(result.contains("PermitRootLogin prohibit-password"));
         assert!(result.contains("AuthorizedKeysFile /etc/ssh/authorized_keys"));
         assert!(result.contains("ClientAliveInterval 15"));
         assert!(result.contains("ClientAliveCountMax 8"));
         assert!(result.contains("PasswordAuthentication no"));
+        assert!(result.contains("AuthenticationMethods publickey"));
     }
 
     #[test]
@@ -296,12 +320,33 @@ PermitRootLogin no";
         assert_eq!(
             directives,
             vec![
-                "PermitRootLogin yes",
+                "PermitRootLogin prohibit-password",
                 "AuthorizedKeysFile /etc/ssh/authorized_keys",
                 "ClientAliveInterval 15",
                 "ClientAliveCountMax 8",
                 "PasswordAuthentication no",
+                "AuthenticationMethods publickey",
             ]
+        );
+    }
+
+    /// Keyboard-interactive auth under either name would allow password auth
+    /// through PAM on an image that ships it enabled; both are stripped and
+    /// `AuthenticationMethods publickey` closes the path for good.
+    #[test]
+    fn patch_strips_keyboard_interactive_under_both_names() {
+        let input = "\
+UsePAM yes
+KbdInteractiveAuthentication yes
+ChallengeResponseAuthentication yes";
+        let result = patch_sshd_config(input);
+        assert!(
+            !result.contains("KbdInteractiveAuthentication"),
+            "kbd-interactive directive must be stripped:\n{result}"
+        );
+        assert!(
+            !result.contains("ChallengeResponseAuthentication"),
+            "legacy alias must be stripped:\n{result}"
         );
     }
 
@@ -445,11 +490,23 @@ PermitRootLogin no";
                 "ClientAliveInterval",
                 "ClientAliveCountMax",
                 "PasswordAuthentication",
+                "AuthenticationMethods",
             ] {
                 let count = count_active_directive(&result, directive);
                 proptest::prop_assert_eq!(
                     count, 1,
                     "directive {} must appear exactly once, found {} in:\n{}",
+                    directive, count, result,
+                );
+            }
+            for directive in [
+                "KbdInteractiveAuthentication",
+                "ChallengeResponseAuthentication",
+            ] {
+                let count = count_active_directive(&result, directive);
+                proptest::prop_assert_eq!(
+                    count, 0,
+                    "directive {} must be stripped, found {} in:\n{}",
                     directive, count, result,
                 );
             }
