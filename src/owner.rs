@@ -67,8 +67,8 @@ mod tests {
         let path = dir.path().join(".sm-ssh-owner");
         let path_str = path.to_str().unwrap();
 
-        set(path_str, "jacob.beaudin").unwrap();
-        assert_eq!(std::fs::read_to_string(&path).unwrap(), "jacob.beaudin");
+        set(path_str, "jane.doe").unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "jane.doe");
     }
 
     #[test]
@@ -77,9 +77,9 @@ mod tests {
         let path = dir.path().join(".sm-ssh-owner");
         let path_str = path.to_str().unwrap();
 
-        set(path_str, "jacob.beaudin").unwrap();
+        set(path_str, "jane.doe").unwrap();
         set(path_str, "should-not-overwrite").unwrap();
-        assert_eq!(std::fs::read_to_string(&path).unwrap(), "jacob.beaudin");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "jane.doe");
     }
 
     #[test]
@@ -88,8 +88,8 @@ mod tests {
         let path = dir.path().join(".sm-ssh-owner");
         let path_str = path.to_str().unwrap();
 
-        std::fs::write(&path, "jacob.beaudin\n").unwrap();
-        assert_eq!(read(path_str).unwrap(), "jacob.beaudin");
+        std::fs::write(&path, "jane.doe\n").unwrap();
+        assert_eq!(read(path_str).unwrap(), "jane.doe");
     }
 
     #[test]

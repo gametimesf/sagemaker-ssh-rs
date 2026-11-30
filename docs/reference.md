@@ -23,12 +23,27 @@ their own container; the rest exist for audit and filtering.
 `/etc/ssh/sshd_config` and appends:
 
 ```
-PermitRootLogin yes                          # SSM sessions arrive as root
+PermitRootLogin prohibit-password            # SSM sessions arrive as root, key-only
 AuthorizedKeysFile /etc/ssh/authorized_keys  # centralized key management
 ClientAliveInterval 15                       # probe every 15 s
 ClientAliveCountMax 8                        # give up after 8 misses (120 s)
 PasswordAuthentication no                    # key-only auth
+AuthenticationMethods publickey              # only pubkey auth can succeed
+KbdInteractiveAuthentication no              # no keyboard-interactive (PAM password)
+ChallengeResponseAuthentication no           # same, for sshd before 8.7
 ```
+
+A base image that ships keyboard-interactive enabled would otherwise allow
+password auth through PAM despite `PasswordAuthentication no`.
+`AuthenticationMethods publickey` blocks that path, and the two `no` lines
+block it again. Both names are written because before OpenSSH 8.7 they are
+separate settings, and `ChallengeResponseAuthentication` defaults to `yes`.
+sshd 7.6 and later accepts both names.
+
+These directives apply to the main `sshd_config` only. sshd uses the first
+value it reads, and a stock `Include /etc/ssh/sshd_config.d/*.conf` comes
+before the appended block. A drop-in file under `sshd_config.d` can therefore
+override any of them.
 
 The 120 s server tolerance sits above a client that runs
 `ServerAliveInterval 30` with `ServerAliveCountMax 3` (90 s). The client must
