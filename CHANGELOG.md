@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.0.1](https://github.com/gametimesf/sagemaker-ssh-rs/compare/v1.0.0...v1.0.1) (2026-11-30)
+
+
+### Bug Fixes
+
+* **sshd:** force key-only auth on every path ([#4](https://github.com/gametimesf/sagemaker-ssh-rs/issues/4)) ([27a699d](https://github.com/gametimesf/sagemaker-ssh-rs/commit/27a699dcd15251bfc51707f47e2116ac6f3ebd1a))
+
 ## [1.0.0](https://github.com/gametimesf/sagemaker-ssh-rs/releases/tag/v1.0.0) (2026-10-13)
 
 First public release. `sagemaker-ssh` is a Rust reimplementation of the
