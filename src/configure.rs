@@ -210,8 +210,6 @@ pub fn patch_sshd_config(input: &str) -> String {
                 && !trimmed.starts_with("ClientAliveCountMax")
                 && !trimmed.starts_with("PasswordAuthentication")
                 && !trimmed.starts_with("AuthenticationMethods")
-                // Keyboard-interactive under both its names; a `yes` here
-                // would allow password auth through PAM.
                 && !trimmed.starts_with("KbdInteractiveAuthentication")
                 && !trimmed.starts_with("ChallengeResponseAuthentication")
         })
