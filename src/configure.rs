@@ -179,14 +179,14 @@ fn write_marker() -> Result<()> {
 ///   would have recovered. Raising the client's tolerance requires raising
 ///   this to stay above it.
 /// - `PasswordAuthentication no` — key-only auth, defense in depth
-/// - `AuthenticationMethods publickey` — only pubkey auth can succeed, on any
-///   path. A base image that ships `KbdInteractiveAuthentication yes` or the
-///   legacy `ChallengeResponseAuthentication yes` would otherwise still allow
-///   password auth through PAM despite `PasswordAuthentication no`. Both names
-///   are stripped above; neither is re-emitted, because the post-8.7 name
-///   (`KbdInteractiveAuthentication`) is a syntax error on older sshd and the
-///   pre-8.7 name only marks the same option deprecated — `AuthenticationMethods`
-///   covers both without a version dependency.
+/// - `AuthenticationMethods publickey` — only pubkey auth can succeed. A base
+///   image that ships keyboard-interactive enabled would otherwise still allow
+///   password auth through PAM despite `PasswordAuthentication no`.
+/// - `KbdInteractiveAuthentication no` + `ChallengeResponseAuthentication no`
+///   — a second control for the same path. Both names are needed: before 8.7
+///   they are separate settings, and `ChallengeResponseAuthentication`
+///   defaults to `yes` and re-enables keyboard-interactive. sshd 7.6+ accepts
+///   both names; on 8.7+ the second is a deprecated alias.
 ///
 /// The marker comment (`# sagemaker-ssh configuration`) is stripped on re-apply
 /// to ensure idempotency.
@@ -225,6 +225,8 @@ pub fn patch_sshd_config(input: &str) -> String {
     result.push_str("ClientAliveCountMax 8\n");
     result.push_str("PasswordAuthentication no\n");
     result.push_str("AuthenticationMethods publickey\n");
+    result.push_str("KbdInteractiveAuthentication no\n");
+    result.push_str("ChallengeResponseAuthentication no\n");
     result
 }
 
@@ -324,28 +326,32 @@ PermitRootLogin no";
                 "ClientAliveCountMax 8",
                 "PasswordAuthentication no",
                 "AuthenticationMethods publickey",
+                "KbdInteractiveAuthentication no",
+                "ChallengeResponseAuthentication no",
             ]
         );
     }
 
     /// Keyboard-interactive auth under either name would allow password auth
-    /// through PAM on an image that ships it enabled; both are stripped and
-    /// `AuthenticationMethods publickey` closes the path for good.
+    /// through PAM on an image that ships it enabled. Both names must be
+    /// replaced with `no`: before 8.7 they are separate settings.
     #[test]
-    fn patch_strips_keyboard_interactive_under_both_names() {
+    fn patch_disables_keyboard_interactive_under_both_names() {
         let input = "\
 UsePAM yes
 KbdInteractiveAuthentication yes
 ChallengeResponseAuthentication yes";
         let result = patch_sshd_config(input);
         assert!(
-            !result.contains("KbdInteractiveAuthentication"),
-            "kbd-interactive directive must be stripped:\n{result}"
+            !result.contains("KbdInteractiveAuthentication yes"),
+            "kbd-interactive must not stay enabled:\n{result}"
         );
         assert!(
-            !result.contains("ChallengeResponseAuthentication"),
-            "legacy alias must be stripped:\n{result}"
+            !result.contains("ChallengeResponseAuthentication yes"),
+            "legacy alias must not stay enabled:\n{result}"
         );
+        assert!(result.contains("KbdInteractiveAuthentication no"));
+        assert!(result.contains("ChallengeResponseAuthentication no"));
     }
 
     /// The server's keepalive tolerance must exceed the client's, so the
@@ -489,22 +495,13 @@ ChallengeResponseAuthentication yes";
                 "ClientAliveCountMax",
                 "PasswordAuthentication",
                 "AuthenticationMethods",
-            ] {
-                let count = count_active_directive(&result, directive);
-                proptest::prop_assert_eq!(
-                    count, 1,
-                    "directive {} must appear exactly once, found {} in:\n{}",
-                    directive, count, result,
-                );
-            }
-            for directive in [
                 "KbdInteractiveAuthentication",
                 "ChallengeResponseAuthentication",
             ] {
                 let count = count_active_directive(&result, directive);
                 proptest::prop_assert_eq!(
-                    count, 0,
-                    "directive {} must be stripped, found {} in:\n{}",
+                    count, 1,
+                    "directive {} must appear exactly once, found {} in:\n{}",
                     directive, count, result,
                 );
             }

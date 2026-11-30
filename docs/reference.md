@@ -28,15 +28,22 @@ AuthorizedKeysFile /etc/ssh/authorized_keys  # centralized key management
 ClientAliveInterval 15                       # probe every 15 s
 ClientAliveCountMax 8                        # give up after 8 misses (120 s)
 PasswordAuthentication no                    # key-only auth
-AuthenticationMethods publickey              # only pubkey can succeed, on any path
+AuthenticationMethods publickey              # only pubkey auth can succeed
+KbdInteractiveAuthentication no              # no keyboard-interactive (PAM password)
+ChallengeResponseAuthentication no           # same, for sshd before 8.7
 ```
 
-`configure` also strips `KbdInteractiveAuthentication` and its legacy alias
-`ChallengeResponseAuthentication`: a base image that ships either one enabled
-would otherwise allow password auth through PAM despite
-`PasswordAuthentication no`. Neither is re-emitted — the modern name is a
-syntax error on pre-8.7 sshd, and `AuthenticationMethods publickey` covers
-both without a version dependency.
+A base image that ships keyboard-interactive enabled would otherwise allow
+password auth through PAM despite `PasswordAuthentication no`.
+`AuthenticationMethods publickey` blocks that path, and the two `no` lines
+block it again. Both names are written because before OpenSSH 8.7 they are
+separate settings, and `ChallengeResponseAuthentication` defaults to `yes`.
+sshd 7.6 and later accepts both names.
+
+These directives apply to the main `sshd_config` only. sshd uses the first
+value it reads, and a stock `Include /etc/ssh/sshd_config.d/*.conf` comes
+before the appended block. A drop-in file under `sshd_config.d` can therefore
+override any of them.
 
 The 120 s server tolerance sits above a client that runs
 `ServerAliveInterval 30` with `ServerAliveCountMax 3` (90 s). The client must
