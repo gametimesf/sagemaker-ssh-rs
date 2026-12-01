@@ -21,6 +21,10 @@ sagemaker-ssh configure
 # accepts the connection and never answers keep the daemon inside the
 # activation call for the SDK's 20 s operation timeout.
 nc -lk 127.0.0.1 9999 >/dev/null 2>&1 &
+# The listener starts in the background. Wait until it accepts, or the
+# daemon's first AWS call fails fast and the daemon exits early.
+for _ in $(seq 1 20); do nc -z 127.0.0.1 9999 && break; sleep 0.25; done
+nc -z 127.0.0.1 9999 || { echo "FAIL: fake AWS endpoint never listened"; exit 1; }
 export AWS_ACCESS_KEY_ID=placeholder AWS_SECRET_ACCESS_KEY=placeholder
 export AWS_REGION=us-west-2 AWS_ENDPOINT_URL=http://127.0.0.1:9999
 
