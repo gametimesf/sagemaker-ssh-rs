@@ -16,7 +16,8 @@ const OPERATION_TIMEOUT: Duration = Duration::from_secs(20);
 pub const DEFAULT_REGION: &str = "us-west-2";
 
 /// The one `SdkConfig` for a process. Every AWS client is built from it, so
-/// credentials are resolved and the HTTP client is built once.
+/// all clients share one credential provider (and its cache) and one HTTP
+/// client.
 ///
 /// `BehaviorVersion` is pinned, not `latest()`, so that new SDK defaults
 /// (retries, timeouts) arrive by a code change, not by `cargo update`.

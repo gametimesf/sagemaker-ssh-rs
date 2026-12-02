@@ -9,7 +9,7 @@
 //! - `configure`: patch `sshd_config`, write the agent config and sudoers.
 //! - `set-owner`: write the owner file.
 //! - `start`: the daemon. See `daemon` for the sequence.
-//! - `stop`, `status`: stop the daemon, report its health.
+//! - `stop`, `status`: stop the daemon; report whether `sshd` and the agent run.
 //!
 //! Logs are `tracing` events with structured fields.
 //! `RUST_LOG=sagemaker_ssh=debug` enables debug output.

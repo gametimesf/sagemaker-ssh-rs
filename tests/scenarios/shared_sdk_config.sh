@@ -1,14 +1,8 @@
 #!/bin/bash
 # Scenario: every AWS call site shares the single `SdkConfig` built in
 # `daemon::run_daemon` after region detection. Each `start` must emit
-# `marker="shared_sdk_config_built"` exactly once — duplicate emissions mean
-# a call site has regressed to constructing its own SDK config, which
-# re-walks the credential provider chain and rebuilds the HTTP client for
-# no benefit.
-#
-# Invariant under test: the optimization (collapse three
-# `aws_config::defaults(...).load().await` sites into one `aws::load_sdk_config`)
-# stays collapsed.
+# `marker="shared_sdk_config_built"` exactly once. Two or more mean a call
+# site builds its own SDK config.
 set -euxo pipefail
 
 apt-get update -qq

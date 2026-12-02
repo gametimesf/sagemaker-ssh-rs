@@ -67,9 +67,9 @@ and launch with `sudo -E`.
 
 The snapshot excludes `HOME`, `USER`, `MAIL`, `LC_ALL`, `LS_COLORS`, `LANG`,
 `LANGUAGE`, `HOSTNAME`, `PWD`, `TERM`, `SHLVL`, `_`, and each variable that
-starts with `BASH_FUNC_`. `START_SSH` is always written as `false`, and set
-to `false` in the environment of `sshd` and the SSM agent, the processes
-that user sessions descend from. If your entrypoint launches
+starts with `BASH_FUNC_`. `START_SSH` is always written as `false`, so SSH
+sessions get `false`. The daemon also starts the SSM agent with `false`,
+so SSM sessions, which inherit the agent's environment, get it too. If your entrypoint launches
 the daemon when `START_SSH=true`, the pin stops an SSH login from launching a
 second daemon.
 

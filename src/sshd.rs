@@ -15,9 +15,10 @@ pub fn start() -> Result<()> {
     Ok(())
 }
 
-/// `service ssh start` with `START_SSH=false` in the child environment.
-/// `sshd` and the agent get the pin because user sessions descend from
-/// them; see `daemon::agent_command` for why.
+/// `service ssh start` with `START_SSH=false` set. Debian's `service`
+/// clears the environment before it starts `sshd`, so SSH sessions get the
+/// value from `/etc/environment`. The pin covers a `service` that does not
+/// clear it; see `daemon::agent_command` for why the value matters.
 fn start_command() -> std::process::Command {
     let mut cmd = std::process::Command::new("service");
     cmd.args(["ssh", "start"]).env("START_SSH", "false");

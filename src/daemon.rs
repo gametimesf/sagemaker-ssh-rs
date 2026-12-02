@@ -59,10 +59,10 @@ const REGISTRATION_SETTLE: Duration = Duration::from_secs(30);
 /// reap, deregistration (`ssm::DEREGISTER_TIMEOUT`), and `service ssh stop`.
 /// Otherwise `stop` kills a daemon that is doing what `stop` asked for.
 /// `stop_grace_exceeds_daemon_shutdown_budget` pins the inequality.
+/// `service ssh stop` has no timeout; the test allows it 3 s.
 const STOP_GRACE: Duration = pidlock::DEFAULT_GRACE;
 
-/// How long to wait for an orphaned agent to exit after `SIGTERM`. The agent
-/// normally exits in well under a second.
+/// How long to wait for an orphaned agent to exit after `SIGTERM`.
 const AGENT_STOP_GRACE: Duration = Duration::from_secs(3);
 
 /// The `start` subcommand. Blocks until a signal arrives or the agent exits.
@@ -213,9 +213,9 @@ async fn run_daemon_inner(
 /// Run the agent as a child and wait for it to exit or for a signal.
 ///
 /// On a signal: `SIGTERM` the agent, wait `AGENT_SHUTDOWN_GRACE`, then
-/// `SIGKILL`. When this returns, the agent has exited (or was killed and
-/// had `AGENT_REAP_GRACE` to be reaped), so deregistration does not run
-/// while the agent is still connected.
+/// `SIGKILL`, and wait up to `AGENT_REAP_GRACE` to reap it. This is best
+/// effort: deregistration runs after it returns, and the agent should be
+/// gone by then, but a failed signal or a reap timeout is only logged.
 async fn run_agent_foreground(
     sigterm: &mut tokio::signal::unix::Signal,
     sigint: &mut tokio::signal::unix::Signal,

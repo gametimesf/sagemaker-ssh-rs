@@ -155,9 +155,10 @@ fn read_pid_hint(pid_file: &str) -> Option<i32> {
 /// `comm` is this binary. Otherwise the PID may be stale and reused by an
 /// unrelated process.
 ///
-/// The check and the `kill` are not atomic: the PID can be reused between
-/// them. The window is a few microseconds, against a PID space that the
-/// kernel cycles through before it reuses a number.
+/// Both checks are heuristics. The check and the `kill` are not atomic, so
+/// the PID can be reused between them, and a process can change its own
+/// `comm`. A pidfd (`pidfd_open`, `pidfd_send_signal`) would close the
+/// reuse gap.
 fn signal_holder(pid_file: &str, pid: Option<i32>, signal: Signal) {
     let Some(pid) = pid else {
         tracing::warn!(

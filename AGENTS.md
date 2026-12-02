@@ -42,8 +42,9 @@ Toolchain, musl target, and components are pinned in `rust-toolchain.toml`.
   the client's keepalive tolerance (90 s today). The client decides that a
   connection is dead, never sshd.
 - `/etc/environment` is written at 0600 via tempfile + rename, never
-  truncate-in-place. `START_SSH` is always written `false` and pinned `false`
-  for `sshd` and the SSM agent, so an SSH login cannot start a second daemon.
+  truncate-in-place. `START_SSH` is always written `false` (SSH sessions read it) and
+  pinned `false` for the agent (SSM sessions inherit it), so a login cannot
+  start a second daemon.
 - Sudoers files go through `visudo -cf` on a tempfile before rename.
 - `pidlock` uses `flock` as the source of truth; the PID in the file is a
   hint for signaling only, values below 2 are never signaled, a PID is

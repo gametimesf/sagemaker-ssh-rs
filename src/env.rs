@@ -69,13 +69,14 @@ pub fn save_environment(path: &str) -> anyhow::Result<()> {
 /// The first line is always `START_SSH="false"`, and an incoming
 /// `START_SSH` is dropped, so an SSH login cannot start a second daemon.
 /// The value is set here, not with `std::env::set_var`, which is `unsafe`
-/// in edition 2024 because it races `getenv` on other threads. Spawned
-/// children get the same value through `Command::env`.
+/// in edition 2024 because it races `getenv` on other threads. SSM
+/// sessions get the same value from the agent's environment
+/// (`daemon::agent_command`).
 ///
 /// Newlines, carriage returns, and both quote characters are removed from
 /// values. A newline would start a new `KEY=value` line. `pam_env` removes
-/// one pair of outer quotes but does not process escapes, so an inner quote
-/// would cut the value short or stay as a literal escape sequence.
+/// outer quotes and does not process escapes, so an inner quote or an
+/// escape sequence does not reliably reach the session as written.
 fn render_environment<K: AsRef<str>, V: AsRef<str>>(
     vars: impl IntoIterator<Item = (K, V)>,
 ) -> String {

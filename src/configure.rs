@@ -74,8 +74,8 @@ fn write_ssm_agent_config() -> Result<()> {
     .context("failed to write /etc/amazon/ssm/amazon-ssm-agent.json")
 }
 
-/// Passwordless sudo for `ssm-user`, the account Session Manager creates
-/// sessions as.
+/// Passwordless sudo for `ssm-user`, the default account that Session
+/// Manager shells run as.
 fn write_ssm_user_sudoers() -> Result<()> {
     write_sudoers_validated(
         "/etc/sudoers.d/ssm-agent-users",
@@ -153,10 +153,11 @@ fn write_marker() -> Result<()> {
 /// own marker comment too makes the function idempotent.
 ///
 /// - `PermitRootLogin prohibit-password`: developers log in as root
-///   through the SSM tunnel; root may log in with a key only.
+///   through the SSM tunnel; root may not log in with a password.
 /// - `AuthorizedKeysFile /etc/ssh/authorized_keys`: one root-owned key file.
-/// - `ClientAliveInterval 15`, `ClientAliveCountMax 8`: a probe every 15 s,
-///   disconnect after 8 unanswered (120 s). Set as a pair: the count
+/// - `ClientAliveInterval 15`, `ClientAliveCountMax 8`: a probe after each
+///   15 s with no data from the client, and a disconnect after 8 unanswered
+///   probes (about 120 s of silence). Set as a pair: the count
 ///   defaults to 3, so the interval alone gives 45 s. 120 s must stay above
 ///   the client's tolerance (`ServerAliveInterval 30` x `ServerAliveCountMax
 ///   3` = 90 s), so the client is the side that decides a connection is
@@ -177,7 +178,6 @@ pub fn patch_sshd_config(input: &str) -> String {
             if trimmed == "# sagemaker-ssh configuration" {
                 return false;
             }
-            // Comments stay, including commented-out directives.
             if trimmed.starts_with('#') {
                 return true;
             }
