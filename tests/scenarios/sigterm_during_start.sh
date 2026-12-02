@@ -21,6 +21,10 @@ sagemaker-ssh configure
 # accepts the connection and never answers keep the daemon inside the
 # activation call for the SDK's 20 s operation timeout.
 nc -lk 127.0.0.1 9999 >/dev/null 2>&1 &
+# The listener starts in the background. Wait until it accepts, or the
+# daemon's first AWS call fails fast and the daemon exits early.
+for _ in $(seq 1 20); do nc -z 127.0.0.1 9999 && break; sleep 0.25; done
+nc -z 127.0.0.1 9999 || { echo "FAIL: fake AWS endpoint never listened"; exit 1; }
 export AWS_ACCESS_KEY_ID=placeholder AWS_SECRET_ACCESS_KEY=placeholder
 export AWS_REGION=us-west-2 AWS_ENDPOINT_URL=http://127.0.0.1:9999
 
@@ -35,12 +39,16 @@ export AWS_REGION=us-west-2 AWS_ENDPOINT_URL=http://127.0.0.1:9999
 sagemaker-ssh start --owner "test.user" >/tmp/start.log 2>&1 &
 DAEMON_PID=$!
 
-# Give it a moment to acquire the pidlock and start sshd.
-for _ in 1 2 3 4 5 6 7 8 9 10; do
-    [ -f /var/run/sagemaker-ssh.pid ] && break
-    sleep 0.5
+# Wait until the daemon has resolved the owner. The pidfile is not enough:
+# the pidlock is taken before the signal handlers are installed, so a
+# SIGTERM sent as soon as the pidfile exists can hit the default action
+# (exit 143, nothing logged). Owner resolution runs after the handlers and
+# before SSM activation, which blocks on the dead endpoint above.
+for _ in $(seq 1 40); do
+    grep -q "resolved instance owner" /tmp/start.log && break
+    sleep 0.25
 done
-[ -f /var/run/sagemaker-ssh.pid ] || { echo "FAIL: pidlock never created"; cat /tmp/start.log; exit 1; }
+grep -q "resolved instance owner" /tmp/start.log || { echo "FAIL: daemon never resolved the owner"; cat /tmp/start.log; exit 1; }
 
 # Send SIGTERM. The daemon should exit within a few seconds.
 kill -TERM $DAEMON_PID || {
