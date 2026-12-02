@@ -84,11 +84,12 @@ does not carry SSH traffic.
 From step 3 on, every exit (signal, error, or agent exit) runs cleanup:
 stop the agent, deregister the instance, stop `sshd`, release the lock.
 
-![The daemon's worst case of 23 s fits inside the 25 s that stop waits](docs/diagrams/shutdown-budget.svg)
+![The daemon's 23 s shutdown budget fits inside the 25 s that stop waits](docs/diagrams/shutdown-budget.svg)
 
-The daemon's worst-case shutdown is 10 s for the agent, 2 s to reap it,
-8 s to deregister, and 3 s for `sshd`. `stop` waits 25 s before it sends
-`SIGKILL`, so it never kills a daemon that is still cleaning up. A clean
+The daemon's shutdown budget is 10 s for the agent, 2 s to reap it, 8 s
+to deregister, and 3 s allowed for `service ssh stop`, which has no timeout
+of its own. `stop` waits 25 s before it sends `SIGKILL`, so a daemon that
+stays within that budget is never killed while it cleans up. A clean
 stop in Studio takes about 7 s.
 
 ## Quick start

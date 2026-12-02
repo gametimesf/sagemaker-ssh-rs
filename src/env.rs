@@ -74,9 +74,9 @@ pub fn save_environment(path: &str) -> anyhow::Result<()> {
 /// (`daemon::agent_command`).
 ///
 /// Newlines, carriage returns, and both quote characters are removed from
-/// values. A newline would start a new `KEY=value` line. `pam_env` removes
-/// outer quotes and does not process escapes, so an inner quote or an
-/// escape sequence does not reliably reach the session as written.
+/// values. A newline would start a new `KEY=value` line. `pam_env` strips
+/// quote characters, inner ones included, and does not process backslash
+/// escapes, so a quote in a value cannot reach the session as written.
 fn render_environment<K: AsRef<str>, V: AsRef<str>>(
     vars: impl IntoIterator<Item = (K, V)>,
 ) -> String {

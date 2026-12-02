@@ -6,9 +6,9 @@ use aws_config::timeout::TimeoutConfig;
 use aws_config::{BehaviorVersion, Region, SdkConfig};
 use thiserror::Error;
 
-/// Bound on each AWS operation, retries included. The SDK's defaults bound
-/// only the connect, so without this a stalled endpoint blocks startup or
-/// shutdown with no limit.
+/// Bound on each AWS operation, retries included. The SDK's defaults set a
+/// connect timeout (3.1 s) but no operation timeout, so without this a
+/// stalled endpoint could block startup or shutdown with no limit.
 const OPERATION_TIMEOUT: Duration = Duration::from_secs(20);
 
 /// Region when neither `AWS_REGION` nor `AWS_DEFAULT_REGION` is set. The
