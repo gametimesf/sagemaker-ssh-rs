@@ -17,6 +17,20 @@ instead.
 [AGENTS.md](AGENTS.md) has the module layout, the invariants with tests, and
 the release mechanics.
 
+## Diagrams
+
+`docs/diagrams/*.excalidraw` are the sources. Open one at
+[excalidraw.com](https://excalidraw.com) (File > Open), edit, save it back,
+and render the SVGs with a local renderer:
+
+```sh
+docker run --rm -p 127.0.0.1:8004:8004 yuzutech/kroki-excalidraw
+scripts/render-diagrams.sh
+```
+
+Keep the boxes to a few words. The text under each diagram in the README
+explains it.
+
 ## Pull requests
 
 - Keep PRs small and focused.

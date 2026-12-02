@@ -54,44 +54,42 @@ is the same, so images and tooling built for the helper keep working.
 
 ## How it works
 
-```mermaid
-sequenceDiagram
-    autonumber
-    participant LCC as Lifecycle script
-    participant D as sagemaker-ssh start
-    participant SSHD as sshd
-    participant AWS as SSM / STS
-    participant A as amazon-ssm-agent
+![You reach sshd through SSM and the agent; sagemaker-ssh runs both](docs/diagrams/connection-path.svg)
 
-    LCC->>D: sudo sagemaker-ssh start --owner jane.doe
-    D->>D: take the PID lock, write /etc/environment (0600)
-    D->>SSHD: service ssh start
-    D->>AWS: GetCallerIdentity, CreateActivation (5 tags)
-    AWS-->>D: activation code and id
-    D->>A: amazon-ssm-agent -register
-    A->>AWS: RegisterManagedInstance
-    AWS-->>A: mi-0123...
-    D->>A: run in the foreground
-    Note over D,A: The daemon blocks here until a signal arrives
-```
+1. Your `ssh` runs `aws ssm start-session` as its `ProxyCommand`. IAM
+   decides whether you may start the session.
+2. `amazon-ssm-agent` in the container holds an outbound HTTPS connection
+   to SSM. The container needs no inbound port.
+3. The agent forwards the session to `sshd` on port 22, which accepts only
+   the keys in `/etc/ssh/authorized_keys`.
 
-Developers connect with plain `ssh` and an SSM `ProxyCommand`. Only outbound
-HTTPS leaves the container.
+`sagemaker-ssh` (dashed lines) starts and stops the agent and `sshd`. It
+does not carry SSH traffic.
 
-```mermaid
-flowchart LR
-    L[Laptop<br/>ssh root@mi-0123...] -->|aws ssm start-session<br/>AWS-StartSSHSession| S[SSM Session Manager]
-    S -->|outbound HTTPS from the container| A[amazon-ssm-agent]
-    A --> SSHD[sshd :22]
-    subgraph Studio container
-        D[sagemaker-ssh start] --> A
-        D --> SSHD
-    end
-```
+![The eight start steps; steps 3 to 8 all exit through cleanup](docs/diagrams/start-sequence.svg)
 
-Shutdown: agent `SIGTERM` (10 s), deregistration (8 s), `sshd` stop, exit 0.
-`stop` waits 25 s for a live daemon before `SIGKILL`. A clean stop in Studio
-takes about 7 s.
+`sagemaker-ssh start` runs these steps in order:
+
+1. Take the PID lock. A daemon that is still running gets `SIGTERM` and
+   shuts down first.
+2. Stop an agent left behind by a daemon that was killed.
+3. Install the `SIGTERM` and `SIGINT` handlers.
+4. Deregister an instance left behind by a daemon that was killed.
+5. Write `/etc/environment` (mode 0600), then start `sshd`.
+6. Resolve the owner. Without one, the daemon stops before it creates
+   anything in AWS.
+7. Create the SSM activation with the five tags, and register the agent.
+8. Run the agent in the foreground until a signal arrives.
+
+From step 3 on, every exit (signal, error, or agent exit) runs cleanup:
+stop the agent, deregister the instance, stop `sshd`, release the lock.
+
+![The daemon's worst case of 23 s fits inside the 25 s that stop waits](docs/diagrams/shutdown-budget.svg)
+
+The daemon's worst-case shutdown is 10 s for the agent, 2 s to reap it,
+8 s to deregister, and 3 s for `sshd`. `stop` waits 25 s before it sends
+`SIGKILL`, so it never kills a daemon that is still cleaning up. A clean
+stop in Studio takes about 7 s.
 
 ## Quick start
 
@@ -100,7 +98,7 @@ takes about 7 s.
 Copy the binary from the release image:
 
 ```dockerfile
-FROM ghcr.io/gametimesf/sagemaker-ssh-rs:v1.0.0 AS sagemaker-ssh
+FROM ghcr.io/gametimesf/sagemaker-ssh-rs:v1.0.1 AS sagemaker-ssh
 FROM your-sagemaker-studio-image
 COPY --from=sagemaker-ssh /sagemaker-ssh /usr/local/bin/sagemaker-ssh
 RUN echo "sagemaker-user ALL=(ALL) NOPASSWD: /usr/local/bin/sagemaker-ssh" \
@@ -110,7 +108,7 @@ RUN echo "sagemaker-user ALL=(ALL) NOPASSWD: /usr/local/bin/sagemaker-ssh" \
 Or download the release tarball and verify its checksum:
 
 ```sh
-VERSION=v1.0.0
+VERSION=v1.0.1
 BASE="https://github.com/gametimesf/sagemaker-ssh-rs/releases/download/$VERSION"
 curl -fsSLO "$BASE/sagemaker-ssh-x86_64-unknown-linux-musl.tar.gz"
 curl -fsSLO "$BASE/sagemaker-ssh-x86_64-unknown-linux-musl.tar.gz.sha256"
@@ -178,7 +176,7 @@ registration:
 {
   "Sid": "SagemakerSshDaemon",
   "Effect": "Allow",
-  "Action": ["ssm:CreateActivation", "sts:GetCallerIdentity"],
+  "Action": ["ssm:CreateActivation"],
   "Resource": "*"
 },
 {
@@ -262,7 +260,13 @@ For an IDE, the same `ProxyCommand` in `~/.ssh/config`:
 Host mi-*
     User root
     ProxyCommand aws ssm start-session --target %h --document-name AWS-StartSSHSession --parameters portNumber=%p
+    ServerAliveInterval 30
+    ServerAliveCountMax 3
 ```
+
+The two `ServerAlive` lines let the client wait 90 s for a quiet
+connection. `sshd` waits 120 s, so the client is the side that decides that
+a connection is dead.
 
 ## Reference
 
