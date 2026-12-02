@@ -1,36 +1,30 @@
-//! SSM (Systems Manager) activation, registration, and deregistration.
-//!
-//! Manages the SSM hybrid activation lifecycle:
-//! 1. Create an activation with ownership/resource tags
-//! 2. Register the SSM agent with the activation credentials
-//! 3. Deregister the managed instance on shutdown (best-effort)
+//! The SSM hybrid activation lifecycle: create a tagged activation, register
+//! the agent with it, and deregister the managed instance at shutdown.
 
 use std::time::Duration;
 
 use anyhow::{Context, Result};
 use aws_config::SdkConfig;
 
-/// Upper bound on the DeregisterManagedInstance call. It runs during
-/// shutdown, where a slow SSM endpoint must not hold up local cleanup past
-/// the container's stop grace period, and during startup recovery.
-pub(crate) const DEREGISTER_TIMEOUT: Duration = Duration::from_secs(8);
-
 use crate::{metadata, tags};
 
-/// Result of creating an SSM hybrid activation.
+/// Bound on `DeregisterManagedInstance`. It runs during shutdown, where a
+/// slow endpoint must not use up the container's stop grace period.
+pub(crate) const DEREGISTER_TIMEOUT: Duration = Duration::from_secs(8);
+
+/// Path that `amazon-ssm-agent -register` writes. It holds the managed
+/// instance ID and region; the agent keeps the instance's private key in
+/// its own vault.
+const REGISTRATION_FILE: &str = "/var/lib/amazon/ssm/registration";
+
 pub struct Activation {
     pub id: String,
     pub code: String,
 }
 
-/// Create an SSM hybrid activation tagged with ownership and resource metadata.
-///
-/// Requires `ssm:CreateActivation`, `iam:PassRole`, and `sts:GetCallerIdentity`
-/// permissions on the container's execution role.
-///
-/// `sdk_config` is built once at daemon startup and shared with every other AWS
-/// call (deregistration, DescribeDomain) so the credential provider chain and
-/// HTTP client are initialized exactly once per `start` invocation.
+/// Create a single-use activation with the five `SSH*` tags. The execution
+/// role needs `ssm:CreateActivation` and `iam:PassRole`
+/// (`sts:GetCallerIdentity` needs no permission).
 pub async fn create_activation(
     sdk_config: &SdkConfig,
     owner: &str,
@@ -40,7 +34,6 @@ pub async fn create_activation(
     let ssm_client = aws_sdk_ssm::Client::new(sdk_config);
     let sts_client = aws_sdk_sts::Client::new(sdk_config);
 
-    // Resolve creator identity from STS
     tracing::debug!("calling sts:GetCallerIdentity");
     let identity = sts_client.get_caller_identity().send().await.context(
         "failed to get caller identity — are AWS credentials available? \
@@ -50,25 +43,18 @@ pub async fn create_activation(
     let creator = identity.user_id().unwrap_or("unknown").to_string();
     tracing::debug!(creator = %creator, "resolved creator identity");
 
-    // A clock before the Unix epoch would silently produce `SSHTimestamp="0"`
-    // under `unwrap_or_default()`, which on a SageMaker container means "the
-    // host clock is broken." Better to fail the activation loudly than to
-    // tag the managed instance with a misleading timestamp that downstream
-    // tooling may use for cleanup decisions.
+    // An error, not "0": tooling orders and cleans up instances by this tag.
     let timestamp = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .context("system clock is before the Unix epoch — refusing to mint SSHTimestamp tag")?
         .as_secs()
         .to_string();
 
-    // Resolve IAM role suffix for the activation
-    tracing::debug!("resolving IAM role suffix for SSM activation");
     let role_suffix = metadata::resolve_role_suffix(sdk_config, resource_json)
         .await
         .context("failed to determine IAM role for SSM activation")?;
     tracing::info!(role = %role_suffix, "using IAM role for SSM activation");
 
-    // Build the 5 discovery/ownership tags
     let ssm_tags = build_ssm_tags(
         owner,
         &creator,
@@ -77,7 +63,6 @@ pub async fn create_activation(
         &resource_meta.resource_arn,
     )?;
 
-    // Call SSM CreateActivation
     tracing::debug!(tag_count = ssm_tags.len(), "calling ssm:CreateActivation");
     let mut request = ssm_client
         .create_activation()
@@ -105,11 +90,9 @@ pub async fn create_activation(
     Ok(Activation { id, code })
 }
 
-/// Register the SSM agent with a previously created activation.
-///
-/// Calls `amazon-ssm-agent -register` which writes credentials to
-/// `/var/lib/amazon/ssm/registration`. The activation is consumed (limit 1)
-/// and cannot be reused.
+/// Run `amazon-ssm-agent -register`, which creates the managed instance and
+/// writes `REGISTRATION_FILE`. The activation has a registration limit of
+/// 1, so a failure after the instance is registered still uses it up.
 pub fn register_agent(activation_code: &str, activation_id: &str, region: &str) -> Result<()> {
     tracing::debug!(activation_id, "registering SSM agent");
     let status = std::process::Command::new("amazon-ssm-agent")
@@ -124,9 +107,7 @@ pub fn register_agent(activation_code: &str, activation_id: &str, region: &str) 
             "-y",
         ])
         .status()
-        .context(
-            "failed to execute amazon-ssm-agent — is it installed at /usr/bin/amazon-ssm-agent?",
-        )?;
+        .context("failed to execute amazon-ssm-agent — is it installed and on PATH?")?;
 
     if !status.success() {
         anyhow::bail!(
@@ -139,23 +120,14 @@ pub fn register_agent(activation_code: &str, activation_id: &str, region: &str) 
     Ok(())
 }
 
-/// Best-effort SSM managed instance deregistration.
+/// Deregister the instance named in `REGISTRATION_FILE`, if there is one.
 ///
-/// Reads the instance ID from the SSM registration file (written by
-/// `amazon-ssm-agent -register`) and calls `ssm:DeregisterManagedInstance`.
-/// Failures are logged but not propagated; a stale managed instance shows up
-/// as `ConnectionLost` and has to be deregistered by hand.
-///
-/// On success the registration file is removed so a later `start` or `stop`
-/// in the same container does not try to deregister the same ID again.
-///
-/// Reuses the daemon's shared `SdkConfig`. On the success path that's the
-/// same config `create_activation` already used; on a pre-SSM error path
-/// (e.g. `sshd::start` failed) it's still the single config built in
-/// `daemon::run_daemon` after region detection.
+/// Logs failures and does not return them: this runs during cleanup. An
+/// instance left behind shows as `ConnectionLost` and must be deregistered
+/// by hand. On success the file is removed, so a later `start` or `stop`
+/// does not deregister the same ID again.
 pub async fn deregister_instance(sdk_config: &SdkConfig) {
-    let registration_path = "/var/lib/amazon/ssm/registration";
-    let instance_id = match std::fs::read_to_string(registration_path) {
+    let instance_id = match std::fs::read_to_string(REGISTRATION_FILE) {
         Ok(content) => serde_json::from_str::<serde_json::Value>(&content)
             .ok()
             .and_then(|json| {
@@ -182,7 +154,7 @@ pub async fn deregister_instance(sdk_config: &SdkConfig) {
     match tokio::time::timeout(DEREGISTER_TIMEOUT, call).await {
         Ok(Ok(_)) => {
             tracing::info!(instance_id = %instance_id, "SSM instance deregistered");
-            let _ = std::fs::remove_file(registration_path);
+            let _ = std::fs::remove_file(REGISTRATION_FILE);
         }
         Ok(Err(e)) => tracing::warn!(
             instance_id = %instance_id,
@@ -197,12 +169,7 @@ pub async fn deregister_instance(sdk_config: &SdkConfig) {
     }
 }
 
-/// Build the 5 SSM tags for instance discovery and ownership tracking.
-///
-/// These tag keys must match the original sagemaker-ssh-helper tags exactly —
-/// laptop-side tooling filters by them. `pub(crate)` so the bridge test in
-/// this module's `tests` submodule can verify that the owner string emerging
-/// from `daemon::resolve_owner_at` lands verbatim in the `SSHOwner` tag.
+/// The five `SSH*` tags (keys in `tags`).
 pub(crate) fn build_ssm_tags(
     owner: &str,
     creator: &str,
@@ -270,13 +237,9 @@ mod tests {
         assert_eq!(find_value("SSHResourceName"), "default");
     }
 
-    /// Bridge test: prove the value resolved by `daemon::resolve_owner_at`
-    /// lands verbatim in the `SSHOwner` SSM tag. The `--owner` CLI flag is
-    /// the only signal laptop-side tooling has to find the instance; a
-    /// silent corruption in the resolve→tag path would orphan SSH for that
-    /// user with no obvious symptom. The two unit-level layers
-    /// (`resolve_owner_*` and `build_ssm_tags_preserves_values`) each pass
-    /// in isolation; this test ensures they remain composable.
+    /// End to end from `--owner` to the tag. Developers find their
+    /// instance only by this tag, so any change to the value on the way
+    /// makes the instance unreachable.
     #[test]
     fn cli_owner_flag_lands_verbatim_in_ssh_owner_tag() {
         let resolved = crate::daemon::resolve_owner_at(
@@ -299,9 +262,7 @@ mod tests {
         );
     }
 
-    /// Same bridge, but starting from the file-backed path (no CLI override).
-    /// Catches the case where a future refactor of `resolve_owner_at` mishandles
-    /// trimmed whitespace differently in the file branch than the override branch.
+    /// The same, from the owner file. Both paths must trim the same way.
     #[test]
     fn owner_file_value_lands_verbatim_in_ssh_owner_tag() {
         let dir = tempfile::tempdir().unwrap();
@@ -327,7 +288,6 @@ mod tests {
 
     #[test]
     fn build_ssm_tags_handles_empty_values() {
-        // Unknown resource metadata produces empty strings — should not fail
         let tags = build_ssm_tags("owner", "creator", "0", "", "").unwrap();
         assert_eq!(tags.len(), 5);
     }

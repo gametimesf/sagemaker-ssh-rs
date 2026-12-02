@@ -1,32 +1,24 @@
-//! PID file lock to prevent concurrent daemon instances.
+//! Mutual exclusion between daemons: an exclusive `flock` on the PID file.
 //!
-//! Holds an exclusive `flock(LOCK_EX)` on the PID file for the daemon's
-//! lifetime. The kernel releases the lock automatically when the process
-//! exits, so a crashed daemon does not leave behind a sticky lock and no
-//! stale-PID cleanup is required on startup.
+//! The lock, not the PID, says whether a daemon runs. The kernel releases a
+//! `flock` when the last descriptor for its open file description closes,
+//! including when the process dies, so a crash never leaves a stale lock.
+//! A PID alone could not answer the question: after the process exits, the
+//! kernel can give the same PID to an unrelated process.
 //!
-//! The file itself is never unlinked. `flock` is per inode: a replacement
-//! daemon polls the lock on a handle it already opened, so if the previous
-//! daemon unlinked the path on its way out, the replacement could win the
-//! lock on an inode the path no longer names. Every later `start` or `stop`
-//! would then open a fresh file, see no contention, and act as if no daemon
-//! were running. Leaving the file in place keeps the path and the lock the
-//! same inode for the life of the container.
+//! The PID in the file is a hint, used to log and to signal the holder. A
+//! new daemon that finds the lock held sends `SIGTERM` to the holder, polls
+//! the lock for a grace period, then sends `SIGKILL` once. It signals a PID
+//! only while the file still names it and `/proc/<pid>/comm` is this
+//! binary, so a reused PID is not signaled (except in the short window
+//! described at `signal_holder`). If another daemon takes the
+//! lock during the wait, that daemon becomes the one to signal.
 //!
-//! `flock` is the source of truth for "is another daemon running." The PID
-//! written to the file is a hint used only for logging and for delivering
-//! `SIGTERM` to the previous daemon when a second one starts. Using the PID
-//! for liveness would be a TOCTOU: the PID could be recycled by an unrelated
-//! process between the existence check and the signal.
-//!
-//! On contention the new daemon signals the old one with `SIGTERM`, polls
-//! `flock` for a grace period for the old daemon to release, then escalates
-//! to `SIGKILL` once if it still has not. A PID is only ever signaled if
-//! the pidfile still names it and `/proc/<pid>/comm` is this binary: the
-//! PID is a hint, it can be stale, and a stale PID can be reused by an
-//! unrelated process that root must never signal. If the lock changes hands
-//! while we wait (a replacement daemon took over), the new holder becomes
-//! the one we signal.
+//! The file is never unlinked. Locks conflict per inode, and a waiter polls
+//! on a descriptor it opened earlier. If the holder unlinked the path on
+//! exit, the waiter would hold a lock on an inode the path no longer names,
+//! and every later `start` or `stop` would open a new file and see no
+//! contention.
 
 use std::fs::{File, OpenOptions};
 use std::io::{Seek, Write};
@@ -38,22 +30,21 @@ use anyhow::{Context, Result};
 use nix::sys::signal::{Signal, kill};
 use nix::unistd::Pid;
 
-/// Default PID file path.
 pub const PID_FILE: &str = "/var/run/sagemaker-ssh.pid";
 
-/// How long `acquire` waits for a live previous daemon to exit after SIGTERM
-/// before escalating to SIGKILL. A replacement `start` and `stop` both use
-/// it, so neither kills a daemon that is still inside its own agent shutdown
-/// wait; `daemon::stop_grace_exceeds_daemon_shutdown_budget` pins it above
-/// the daemon's worst case.
+/// How long a waiter gives the holder between `SIGTERM` and `SIGKILL`. Both
+/// a replacement `start` and `stop` use it.
+/// `daemon::stop_grace_exceeds_daemon_shutdown_budget` pins it above the
+/// daemon's worst-case shutdown.
 pub const DEFAULT_GRACE: Duration = Duration::from_secs(25);
 
-/// This daemon's process name as the kernel reports it in `/proc/<pid>/comm`
-/// (the binary basename; well under the 15-byte limit).
+/// The `comm` of a running daemon. The kernel sets `comm` from the
+/// executable's file name, so the binary must be installed as
+/// `sagemaker-ssh`; under another name its holder is never signaled.
 const DAEMON_COMM: &str = env!("CARGO_PKG_NAME");
 
-/// Holds the locked PID file open for the daemon's lifetime. Dropping the
-/// file closes the fd, which releases the kernel-held `flock`.
+/// The locked file, kept open for the life of the process. Dropping it
+/// closes the descriptor, which releases the lock.
 static PIDLOCK: Mutex<Option<File>> = Mutex::new(None);
 
 /// Acquire the PID lock at the default path with the default grace period.
@@ -77,14 +68,12 @@ pub fn acquire_at(pid_file: &str) -> Result<()> {
     acquire_at_within(pid_file, DEFAULT_GRACE)
 }
 
-/// Acquire an exclusive `flock` on the PID file. If a previous daemon holds
-/// it, send SIGTERM, wait up to `grace` for it to exit, then escalate to
-/// SIGKILL once.
+/// Take the lock on `pid_file`. If another daemon holds it, `SIGTERM` it,
+/// wait up to `grace`, then `SIGKILL` it once. On success, write this PID
+/// to the file and keep the file open in `PIDLOCK`.
 ///
-/// On success, the file descriptor is stashed in the `PIDLOCK` static so the
-/// kernel continues to hold the lock until the process exits (or `release_at`
-/// is called). Also writes our PID into the file for observability / signal
-/// delivery by external `sagemaker-ssh stop`.
+/// std opens files with `O_CLOEXEC`, so `sshd` and the agent do not inherit
+/// the descriptor. If they did, the lock would outlive the daemon.
 pub fn acquire_at_within(pid_file: &str, grace: Duration) -> Result<()> {
     let mut file = OpenOptions::new()
         .read(true)
@@ -97,8 +86,6 @@ pub fn acquire_at_within(pid_file: &str, grace: Duration) -> Result<()> {
 
     if !try_flock(&file) {
         tracing::warn!(path = pid_file, "pidlock held by another daemon");
-        // The PID in the file is a hint for signal delivery only. flock is
-        // the source of truth for liveness.
         let mut holder = read_pid_hint(pid_file);
         signal_holder(pid_file, holder, Signal::SIGTERM);
 
@@ -110,9 +97,8 @@ pub fn acquire_at_within(pid_file: &str, grace: Duration) -> Result<()> {
                 acquired = true;
                 break;
             }
-            // A replacement daemon may have taken the lock over while we
-            // waited. It is now the process to stop, and the old PID must
-            // not be signaled again.
+            // Another daemon took the lock while we waited. It is now the
+            // one to stop; the old PID is not signaled again.
             let current = read_pid_hint(pid_file);
             if current.is_some() && current != holder {
                 tracing::warn!(
@@ -139,7 +125,6 @@ pub fn acquire_at_within(pid_file: &str, grace: Duration) -> Result<()> {
         }
     }
 
-    // We hold the flock. Overwrite the file with our PID for observability.
     file.set_len(0)
         .context(format!("failed to truncate {pid_file}"))?;
     file.rewind()
@@ -149,33 +134,30 @@ pub fn acquire_at_within(pid_file: &str, grace: Duration) -> Result<()> {
     file.sync_all()
         .context(format!("failed to fsync {pid_file}"))?;
 
-    // Retain the fd so the kernel keeps the lock until process exit.
     *PIDLOCK.lock().expect("PIDLOCK mutex poisoned") = Some(file);
 
     tracing::debug!(pid, path = pid_file, "acquired pidlock (flock held)");
     Ok(())
 }
 
-/// Release the PID lock by dropping the retained file handle. The file stays
-/// on disk on purpose (see the module doc); the stale PID in it is only ever
-/// used as a signaling hint while someone holds the lock. Safe to call even
-/// if no lock is held.
+/// Release the lock by closing the file. The file stays on disk (see the
+/// module doc). A no-op if no lock is held.
 pub fn release_at(pid_file: &str) {
-    // Drop the File → kernel releases flock.
     *PIDLOCK.lock().expect("PIDLOCK mutex poisoned") = None;
     tracing::debug!(path = pid_file, "released pidlock");
 }
 
-/// Current pidfile contents as a signalable PID, if any.
 fn read_pid_hint(pid_file: &str) -> Option<i32> {
     parse_pid_hint(&std::fs::read_to_string(pid_file).unwrap_or_default())
 }
 
-/// Signal the pidfile's holder, but only if the pidfile still names that PID
-/// and the PID is a process running this binary. The PID is a hint written
-/// by whoever last held the lock; it can be stale, and a stale PID can be
-/// reused by an unrelated process, which root must never signal.
-/// `/proc/<pid>/comm` is the kernel's own record of the executable name.
+/// Send `signal` to `pid`, but only if the file still names it and its
+/// `comm` is this binary. Otherwise the PID may be stale and reused by an
+/// unrelated process.
+///
+/// The check and the `kill` are not atomic: the PID can be reused between
+/// them. The window is a few microseconds, against a PID space that the
+/// kernel cycles through before it reuses a number.
 fn signal_holder(pid_file: &str, pid: Option<i32>, signal: Signal) {
     let Some(pid) = pid else {
         tracing::warn!(
@@ -201,46 +183,41 @@ fn signal_holder(pid_file: &str, pid: Option<i32>, signal: Signal) {
     let _ = kill(Pid::from_raw(pid), signal);
 }
 
-/// Whether `/proc/<pid>/comm` names this daemon's binary. False whenever
-/// procfs is unavailable, which means "do not signal".
+/// Whether `/proc/<pid>/comm` is this binary. False when procfs cannot be
+/// read, which means "do not signal".
 fn is_daemon_process(pid: i32) -> bool {
     std::fs::read_to_string(format!("/proc/{pid}/comm"))
         .map(|comm| comm_is_daemon(&comm))
         .unwrap_or(false)
 }
 
-/// The comparison behind `is_daemon_process`, on the raw `comm` text (the
-/// kernel appends a newline).
+/// `comm` as read from procfs ends in a newline.
 fn comm_is_daemon(comm: &str) -> bool {
     comm.trim_end() == DAEMON_COMM
 }
 
-/// Parse the pidfile contents into a PID that is safe to signal.
+/// Parse the file into a PID that is safe to signal: 2 or higher.
 ///
-/// Rejects anything below 2: POSIX `kill(0, sig)` signals our own process
-/// group and `kill(-1, sig)` signals every process we can reach, which as
-/// root is the whole container. flock protects lock ownership but not file
-/// contents, so a corrupted or maliciously overwritten pidfile must never
-/// turn the SIGTERM/SIGKILL escalation into a broadcast. PID 1 is excluded
-/// too; this daemon is never the container's init.
+/// `kill(0, sig)` signals the caller's process group, `kill(-n, sig)`
+/// process group `n`, and `kill(-1, sig)` every process the caller may
+/// signal: for root, every process in the PID namespace except init and
+/// the caller. The lock does not protect the file's contents, so a corrupt
+/// file must not turn the escalation into a broadcast. PID 1 is the
+/// container's init, never this daemon.
 fn parse_pid_hint(contents: &str) -> Option<i32> {
     contents.trim().parse().ok().filter(|pid| *pid > 1)
 }
 
-/// Non-blocking exclusive flock. Returns true on success, false on contention.
+/// `flock(LOCK_EX | LOCK_NB)`. True if this call took the lock.
 ///
-/// `File::try_lock` issues `flock(LOCK_EX | LOCK_NB)` on Linux, so the lock
-/// interoperates with any other flock holder on the same file. Errors other
-/// than `WouldBlock` (e.g. an unsupported filesystem) are reported as
-/// contention rather than silently swallowed. The caller's retry loop will
-/// surface a persistent real failure as a later `anyhow::bail!`.
+/// Any error, not only `EWOULDBLOCK`, counts as "held". A persistent error
+/// (for example, a filesystem without `flock`) therefore looks like a
+/// holder that never exits, and `acquire_at_within` fails after the grace
+/// period and the `SIGKILL`.
 fn try_flock(file: &File) -> bool {
     file.try_lock().is_ok()
 }
 
-/// Test helper: release any flock held in the global static. Tests that
-/// simulate contention must call this between invocations so the next
-/// `acquire_at` starts from a clean state.
 #[cfg(test)]
 fn reset_for_test() {
     *PIDLOCK.lock().expect("PIDLOCK mutex poisoned") = None;
@@ -251,14 +228,11 @@ mod tests {
     use super::*;
     use std::sync::Mutex as StdMutex;
 
-    // Serialize tests that touch the global PIDLOCK static. Cargo runs tests
-    // in parallel by default, and the static is process-wide.
+    // `PIDLOCK` is process-wide and tests run on parallel threads.
     static TEST_LOCK: StdMutex<()> = StdMutex::new(());
 
-    /// Identity check behind every signal: only a process whose comm is
-    /// this binary's name may be signaled. The test process itself is the
-    /// hashed test executable, not the daemon, so the comparison is tested
-    /// on comm text; the container scenarios cover the real procfs path.
+    /// Tested on `comm` text because the test binary's own `comm` is not
+    /// `sagemaker-ssh`. The container scenarios cover the procfs read.
     #[test]
     fn daemon_identity_check_matches_only_this_binary() {
         assert_eq!(DAEMON_COMM, "sagemaker-ssh");
@@ -269,16 +243,12 @@ mod tests {
         assert!(!comm_is_daemon("sagemaker-ssh-helper\n"));
     }
 
-    /// A PID that cannot exist is never "this daemon", and on a host without
-    /// procfs nothing is, which is the safe default.
     #[test]
     fn daemon_identity_check_is_false_for_a_dead_pid() {
-        // Above pid_max on any sane kernel; cannot be a live process.
+        // Above PID_MAX_LIMIT (2^22), so no process has it.
         assert!(!is_daemon_process(i32::MAX - 1));
     }
 
-    /// kill(0) and kill(-1) are process-group and everyone-I-can-signal
-    /// broadcasts; a corrupted pidfile must never produce them.
     #[test]
     fn pid_hint_rejects_broadcast_and_init_pids() {
         assert_eq!(parse_pid_hint("0"), None);
@@ -312,10 +282,8 @@ mod tests {
         let _guard = TEST_LOCK.lock().unwrap();
         reset_for_test();
 
-        // Write a fake PID into the file before anyone acquires the flock.
-        // Since no process is actually holding the flock, acquire should
-        // succeed immediately and overwrite the file without signaling the
-        // stale PID (which is the behavior the flock-based design relies on).
+        // A PID in the file but no lock held: acquire takes the lock at
+        // once and does not signal the stale PID.
         let dir = tempfile::tempdir().unwrap();
         let pid_file = dir.path().join("sagemaker-ssh.pid");
         let path = pid_file.to_str().unwrap();
@@ -370,10 +338,9 @@ mod tests {
         release_at(path);
     }
 
-    /// The path must name the held lock for as long as the daemon runs, and
-    /// release must free the lock without unlinking the file. flock is per
-    /// open file description, so a second handle in this process stands in
-    /// for a later `stop` or replacement `start` opening the path.
+    /// Each `open` creates a new open file description, and `flock` locks
+    /// on different descriptions conflict even in one process. A second
+    /// handle here therefore stands in for a later `stop` or `start`.
     #[test]
     fn path_names_the_held_lock_and_release_keeps_the_file() {
         let _guard = TEST_LOCK.lock().unwrap();
@@ -403,10 +370,8 @@ mod tests {
         );
     }
 
-    /// Regression for the unlink race: a predecessor that unlinked the path
-    /// after dropping its lock let the successor hold an unlinked inode. With
-    /// the file kept, a successor acquired after a predecessor's release is
-    /// visible to the next opener of the path.
+    /// The unlink race from the module doc: after a hand-off, the lock must
+    /// still be visible through the path.
     #[test]
     fn successor_after_release_is_visible_through_the_path() {
         let _guard = TEST_LOCK.lock().unwrap();
@@ -444,11 +409,6 @@ mod tests {
         release_at(path); // no panic
     }
 
-    /// A second `acquire_at` after `release_at` must succeed. Release drops
-    /// the stored File (closing the fd, releasing the kernel-held flock);
-    /// the next acquire opens a fresh fd, re-locks, and overwrites the
-    /// static. Without this round-trip the same process could never
-    /// gracefully restart its own daemon within a single invocation.
     #[test]
     fn reacquire_after_release_succeeds() {
         let _guard = TEST_LOCK.lock().unwrap();

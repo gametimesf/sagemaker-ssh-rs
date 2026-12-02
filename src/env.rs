@@ -1,10 +1,6 @@
-//! Environment variable persistence for SSH sessions.
-//!
-//! SageMaker containers set env vars (like `SM_CHANNEL_*`, Conda paths) that
-//! are visible to the entrypoint but not to SSH sessions. We snapshot the
-//! environment to `/etc/environment` so that PAM populates SSH shells with the
-//! same variables. The blocklist matches the original `sm-save-env` script to
-//! avoid overriding standard shell vars like `HOME` or `PWD`.
+//! Copy the daemon's environment to `/etc/environment`, which `pam_env`
+//! reads for each SSH session, so that sessions see the variables the
+//! container started with.
 
 use std::fmt::Write as _;
 use std::io::Write;
@@ -12,8 +8,8 @@ use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 
 use anyhow::Context;
 
-/// Blocklist of env vars to exclude from /etc/environment.
-/// Must match the original sm-save-env exactly.
+/// Variables not copied, because each session sets its own value. The same
+/// list as sagemaker-ssh-helper's `sm-save-env`.
 const BLOCKLIST: &[&str] = &[
     "HOME",
     "USER",
@@ -31,25 +27,18 @@ const BLOCKLIST: &[&str] = &[
 
 const BLOCKLIST_PREFIX: &str = "BASH_FUNC_";
 
-/// Save current environment to /etc/environment, matching sm-save-env behavior.
-/// The snapshot always contains `START_SSH="false"` to prevent re-entry on SSH
-/// login; see [`render_environment`].
+/// Write the process environment to `path` at mode 0600.
 ///
-/// File is written with mode 0600 (root-only) because the environment contains
-/// secrets like API keys and registry tokens. PAM's pam_env runs as root
-/// when loading /etc/environment for new sessions, so 0600 is sufficient.
+/// 0600 because the environment holds credentials and tokens; `pam_env`
+/// runs as root, so it can still read the file.
 ///
-/// Uses atomic tempfile+rename because `OpenOptions::mode(0o600)` only applies
-/// when `O_CREAT` creates a fresh inode. On stock Ubuntu `/etc/environment`
-/// already exists at 0644, and truncating into it leaves the old mode intact,
-/// which would expose AWS credentials and API tokens to non-root users.
-/// Writing to a sibling tempfile, forcing the mode, and renaming into place
-/// guarantees the final inode is 0600 regardless of what was there before.
+/// Written to a tempfile, then renamed over `path`. The mode given to `open`
+/// applies only when it creates the file, and stock Ubuntu ships
+/// `/etc/environment` at 0644: writing into that file would keep 0644. The
+/// rename replaces the inode, so the result is 0600 whatever was there.
 pub fn save_environment(path: &str) -> anyhow::Result<()> {
     let output = render_environment(std::env::vars());
 
-    // Atomic tempfile + rename to force 0600 even when the target pre-exists
-    // at a weaker mode (see doc comment above).
     let tmp_path = format!("{path}.sagemaker-ssh.tmp");
     {
         let mut file = std::fs::OpenOptions::new()
@@ -65,35 +54,28 @@ pub fn save_environment(path: &str) -> anyhow::Result<()> {
             .context(format!("failed to fsync {tmp_path}"))?;
     }
 
-    // Force 0600 even if the tempfile pre-existed from a prior crashed run;
-    // OpenOptions::mode is only honored on create.
+    // A tempfile left by a crash keeps its old mode; see above.
     std::fs::set_permissions(&tmp_path, std::fs::Permissions::from_mode(0o600))
         .context(format!("failed to chmod 0600 on {tmp_path}"))?;
 
     std::fs::rename(&tmp_path, path).context(format!("failed to rename {tmp_path} to {path}"))?;
 
-    tracing::info!("saved environment to {path} (mode 0600)");
+    tracing::info!(path, mode = "0600", "saved environment");
     Ok(())
 }
 
-/// Render env pairs into pam_env's `KEY="value"` format.
+/// Format variables as `pam_env` lines: `KEY="value"`.
 ///
-/// Always emits `START_SSH="false"` (and drops any incoming `START_SSH`) so
-/// SSH logins do not re-launch the daemon. Writing the override directly into
-/// the snapshot, rather than mutating the process environment first, keeps
-/// this function pure; `std::env::set_var` is unsafe in edition 2024 because
-/// it races concurrent `getenv` calls in multithreaded processes. Children
-/// that parent user sessions get the same override through their inherited
-/// environment via `Command::env` at the spawn sites (`agent_command` in
-/// daemon.rs, `start_command` in sshd.rs).
+/// The first line is always `START_SSH="false"`, and an incoming
+/// `START_SSH` is dropped, so an SSH login cannot start a second daemon.
+/// The value is set here, not with `std::env::set_var`, which is `unsafe`
+/// in edition 2024 because it races `getenv` on other threads. Spawned
+/// children get the same value through `Command::env`.
 ///
-/// Values are double-quoted with newlines, carriage returns, and both quote
-/// characters stripped. pam_env strips one matching outer pair of `'..'` or
-/// `".."` but does not evaluate shell escapes, so any embedded quote in the
-/// value either truncates early (when PAM finds the matching outer quote) or
-/// leaves a literal escape sequence visible in the SSH session. The expected
-/// contents (AWS credentials, registry tokens, API keys) do not contain
-/// quote characters; stripping is defensive.
+/// Newlines, carriage returns, and both quote characters are removed from
+/// values. A newline would start a new `KEY=value` line. `pam_env` removes
+/// one pair of outer quotes but does not process escapes, so an inner quote
+/// would cut the value short or stay as a literal escape sequence.
 fn render_environment<K: AsRef<str>, V: AsRef<str>>(
     vars: impl IntoIterator<Item = (K, V)>,
 ) -> String {
@@ -108,12 +90,6 @@ fn render_environment<K: AsRef<str>, V: AsRef<str>>(
             continue;
         }
 
-        // Strip newlines (format corruption / injection), carriage returns
-        // (Windows line endings in JSON values), and both quote characters.
-        // pam_env does not evaluate shell escapes, so an embedded quote
-        // either truncates the value early (when pam_env finds its matching
-        // outer quote) or leaves the escape sequence visible in the SSH
-        // session.
         let sanitized: String = value
             .as_ref()
             .chars()
@@ -131,7 +107,6 @@ mod tests {
 
     #[test]
     fn blocklist_matches_original() {
-        // Verify the blocklist contains all vars from sm-save-env
         assert!(BLOCKLIST.contains(&"HOME"));
         assert!(BLOCKLIST.contains(&"USER"));
         assert!(BLOCKLIST.contains(&"MAIL"));
@@ -173,32 +148,24 @@ mod tests {
         let content = std::fs::read_to_string(&path).unwrap();
         assert!(content.contains(r#"START_SSH="false""#));
 
-        // PATH is set in every test environment and is not blocklisted, so
-        // its presence proves save_environment snapshots the live process
-        // environment (the std::env::vars() plumbing), not just the
-        // hard-coded START_SSH line.
+        // PATH is always set and not blocklisted: proof that the live
+        // environment was copied, not only the START_SSH line.
         assert!(
             content.lines().any(|l| l.starts_with("PATH=\"")),
             "live env vars must land in the snapshot; got:\n{content}"
         );
 
-        // Verify file permissions are 0600
         let perms = std::fs::metadata(&path).unwrap().permissions();
         assert_eq!(perms.mode() & 0o777, 0o600, "must be root-only readable");
     }
 
-    /// `/etc/environment` already exists at 0644 on stock Ubuntu, and
-    /// `OpenOptions::mode(0o600)` only applies on `O_CREAT`. Truncate-writing
-    /// into the existing inode leaves the mode at 0644, which would expose
-    /// AWS credentials and API keys to non-root users. The atomic
-    /// tempfile+rename path must force 0600 even when the target pre-exists.
+    /// The stock Ubuntu case from `save_environment`'s doc.
     #[test]
     fn save_forces_0600_when_target_preexists_at_0644() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("environment");
         let path_str = path.to_str().unwrap();
 
-        // Simulate stock Ubuntu /etc/environment at 0644
         std::fs::write(&path, "PRE_EXISTING=1\n").unwrap();
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
         assert_eq!(
@@ -232,9 +199,6 @@ mod tests {
         assert!(content.contains(r#"NEWLINE_TEST="line1line2""#));
     }
 
-    /// A newline in a value would let one variable inject a second
-    /// `KEY=value` line into /etc/environment; stripping collapses the value
-    /// onto a single line instead.
     #[test]
     fn render_prevents_line_injection() {
         let content = render_environment([("INJECT_TEST", "line1\nBAR=injected")]);
@@ -260,20 +224,10 @@ mod tests {
         assert!(content.contains(r#"EMPTY_TEST="""#));
     }
 
-    /// pam_env strips one matching outer pair of `'..'` or `".."` but does
-    /// not evaluate shell-style `'\''` escapes, so an apostrophe embedded in
-    /// a value would either truncate the value or leave the literal escape
-    /// sequence visible in the SSH session. Stripping both quote characters
-    /// and wrapping in double quotes produces a value pam_env can strip
-    /// cleanly.
     #[test]
     fn render_strips_quote_chars_for_pam_env_safety() {
         let content = render_environment([("QUOTE_TEST", r#"it's a "test""#)]);
-        // Both quote characters are stripped from the value; the outer pair
-        // is exactly one double-quote on each side so pam_env strips cleanly.
         assert!(content.contains(r#"QUOTE_TEST="its a test""#));
-        // Defense-in-depth: the literal `'\''` shell escape must never appear,
-        // since pam_env does not evaluate it.
         assert!(!content.contains(r"'\''"));
     }
 

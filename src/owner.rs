@@ -1,47 +1,42 @@
-//! SSH owner identity management.
+//! The owner file: the value of the `SSHOwner` tag when `start` gets no
+//! `--owner`.
 //!
-//! The owner file records the owner identifier for this SageMaker instance.
-//! Written by `set-owner` (runs as sagemaker-user), read by `start` (runs
-//! as root via sudo) to set the SSHOwner tag on the SSM managed instance.
-//!
-//! The file lives in the per-space home volume (/home/sagemaker-user) so the
-//! owner persists across Studio app restarts. The first-writer-wins
-//! semantics prevent accidental overwrites when the LCC re-runs.
+//! `set-owner` writes it as `sagemaker-user`; `start` reads it as root. It
+//! lives in the home volume, so it survives app restarts, and the first
+//! value written stays when the lifecycle script runs again.
 
 use std::fs::OpenOptions;
 use std::io::Write;
 
 use anyhow::{Context, Result};
 
-/// Path matches sagemaker-ssh-helper's `~/.sm-ssh-owner` for sagemaker-user.
-/// Lives in the per-space home volume so it persists across app restarts.
+/// sagemaker-ssh-helper's `~/.sm-ssh-owner` for `sagemaker-user`.
 pub const OWNER_FILE: &str = "/home/sagemaker-user/.sm-ssh-owner";
 
-/// Write owner identity to a file. Skips if the file already exists.
-/// Uses O_CREAT|O_EXCL for atomic create-or-skip (no TOCTOU race).
+/// Write `user_id` to `path` unless the file exists. `create_new` is
+/// `O_CREAT | O_EXCL`, so of several concurrent callers exactly one creates
+/// the file. The create and the write are separate steps: a crash between
+/// them leaves an empty file that `set` does not repair, and `start` then
+/// rejects it. `--owner` avoids the file entirely.
 pub fn set(path: &str, user_id: &str) -> Result<()> {
     match OpenOptions::new().write(true).create_new(true).open(path) {
         Ok(mut file) => {
             file.write_all(user_id.as_bytes())?;
-            tracing::info!("set owner to: {user_id}");
+            tracing::info!(owner = user_id, "set owner");
             Ok(())
         }
         Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
             let existing =
                 std::fs::read_to_string(path).context("failed to read existing owner file")?;
-            tracing::info!("owner already set to: {}", existing.trim());
+            tracing::info!(owner = existing.trim(), "owner already set");
             Ok(())
         }
         Err(e) => Err(anyhow::anyhow!("failed to write owner file {path}: {e}")),
     }
 }
 
-/// Read owner identity from file.
-///
-/// Returns the underlying I/O error if the file cannot be read. Callers must
-/// decide how to handle the error; do NOT fall back to a placeholder — the
-/// SSHOwner tag is the only way the client discovers this instance, and a
-/// placeholder produces zombie registrations that silently break SSH.
+/// Read the owner file, trimmed. An empty file returns an empty string; the
+/// caller rejects it.
 pub fn read(path: &str) -> Result<String> {
     let raw = std::fs::read_to_string(path)
         .with_context(|| format!("failed to read owner file {path}"))?;
@@ -117,7 +112,6 @@ mod tests {
         let path = dir.path().join(".sm-ssh-owner");
         let path_str = path.to_str().unwrap().to_string();
 
-        // Spawn 10 threads that all try to set-owner simultaneously
         let handles: Vec<_> = (0..10)
             .map(|i| {
                 let p = path_str.clone();
@@ -127,10 +121,9 @@ mod tests {
 
         let results: Vec<_> = handles.into_iter().map(|h| h.join().unwrap()).collect();
 
-        // All threads should succeed (first writer wins, rest skip)
         assert!(results.iter().all(|r| r.is_ok()));
 
-        // Exactly one user should have been written (no torn writes)
+        // One value, not an interleaving of several.
         let content = std::fs::read_to_string(&path).unwrap();
         assert!(
             content.starts_with("user-"),

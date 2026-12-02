@@ -1,13 +1,24 @@
-//! Daemon lifecycle orchestration.
+//! The daemon (`sagemaker-ssh start`): the start sequence, signal handling,
+//! and cleanup. It supervises `amazon-ssm-agent` as its child process and
+//! controls `sshd` through `service ssh`; `sshd` is not its child.
 //!
-//! Coordinates the startup sequence (env save → sshd → SSM activation →
-//! agent registration → foreground agent), handles signals, and ensures
-//! cleanup on all exit paths (success, error, SIGTERM/SIGINT).
+//! `run_daemon` is the `start` subcommand. Its order is load-bearing:
 //!
-//! Error-path invariant: once sshd is started, **all** exit paths run the
-//! outer cleanup (deregister → sshd::stop → pidlock::release). Signal-triggered
-//! exits during SSM activation / registration flow through the same outer
-//! cleanup so any partially created managed instance is deregistered.
+//! 1. Take the PID lock. A live previous daemon gets `SIGTERM` and runs its
+//!    own shutdown first.
+//! 2. Stop an SSM agent that outlived a hard-killed daemon.
+//! 3. Install `SIGTERM`/`SIGINT` handlers, before any step below can be
+//!    interrupted.
+//! 4. Deregister a managed instance left by a hard-killed daemon.
+//! 5. Write `/etc/environment`, then start `sshd`. Both are local only.
+//! 6. Resolve the owner. A failure here stops before any AWS resource exists.
+//! 7. Create the SSM activation and register the agent with it.
+//! 8. Run the agent in the foreground until a signal or its exit.
+//!
+//! Every exit from steps 3 to 8 (success, error, or signal) runs the same
+//! cleanup: deregister, stop `sshd`, release the lock. A signal during
+//! activation or registration therefore cannot leave a registered instance.
+//! `docs/diagrams/start-sequence.svg` draws this sequence.
 
 use std::time::{Duration, Instant};
 
@@ -18,76 +29,60 @@ use nix::unistd::Pid;
 
 use crate::{aws, env, metadata, owner, pidlock, sshd, ssm};
 
-/// `/proc/PID/comm` for amazon-ssm-agent, as the kernel exposes it.
-///
-/// Linux writes comm from the executable basename and truncates to
-/// `TASK_COMM_LEN - 1` (15 bytes). The agent binary is `amazon-ssm-agent`
-/// (16 bytes), so the kernel-visible value is the 15-byte prefix below.
-/// `pkill -x` against this exact string matches only the agent process
-/// and avoids the substring hazard of `pkill -f amazon-ssm-agent`, which
-/// matched against the full `/proc/PID/cmdline` and would also terminate
-/// any sibling process containing the substring (a `journalctl -u
-/// amazon-ssm-agent` invocation, a tail of an agent log, an editor open
-/// on a related source file).
-///
-/// Future readers: this string is intentionally one byte shorter than
-/// the full agent name. Do not append the trailing `t`. The unit test in
-/// this module pins the invariant so a "fix" fails loudly.
+/// The SSM agent's name in `/proc/<pid>/comm`. The kernel truncates `comm`
+/// to 15 bytes (`TASK_COMM_LEN - 1`), and `amazon-ssm-agent` is 16, so this
+/// is one byte short on purpose. `pkill -x` on it matches only the agent;
+/// `pkill -f amazon-ssm-agent` would also match any command line that
+/// contains the name, such as `journalctl -u amazon-ssm-agent`.
 const AGENT_COMM: &str = "amazon-ssm-agen";
 
-/// How long the daemon waits for its SSM agent to exit after SIGTERM before
-/// SIGKILL, and how long it then waits to reap the killed child.
+/// How long the daemon waits for its agent to exit after `SIGTERM`.
 const AGENT_SHUTDOWN_GRACE: Duration = Duration::from_secs(10);
+
+/// How long the daemon waits to reap the agent after `SIGKILL`.
 const AGENT_REAP_GRACE: Duration = Duration::from_secs(2);
 
+/// How long a signaled daemon waits for `amazon-ssm-agent -register` to
+/// finish. The blocking task cannot be cancelled, and the subprocess is not
+/// killed: if it creates a managed instance, cleanup must see the
+/// registration file to deregister it.
+///
+/// This is longer than `STOP_GRACE` on purpose. A `stop` during
+/// registration kills the daemon, then stops the agent and deregisters by
+/// itself. `-register` has the agent's `comm`, so `stop` kills it too, and
+/// an instance created at that moment can be left with no registration
+/// file.
+const REGISTRATION_SETTLE: Duration = Duration::from_secs(30);
+
 /// How long `stop` waits for a live daemon to finish its own shutdown before
-/// SIGKILL. It must exceed the daemon's worst-case shutdown: the agent wait
-/// and reap above, then a deregistration attempt (`ssm::DEREGISTER_TIMEOUT`),
-/// then `sshd::stop` (`service ssh stop`, normally well under a second), or
-/// `stop` would kill a daemon that is doing exactly what `stop` wants. The
-/// unit test `stop_grace_exceeds_daemon_shutdown_budget` pins the sum. The
-/// 30 s registration-settle wait in `run_daemon_inner` exceeds this on
-/// purpose: a `stop` during registration SIGKILLs the daemon, and `stop`'s
-/// own agent stop and deregistration cover that case.
+/// `SIGKILL`. It must exceed the daemon's worst case: agent shutdown and
+/// reap, deregistration (`ssm::DEREGISTER_TIMEOUT`), and `service ssh stop`.
+/// Otherwise `stop` kills a daemon that is doing what `stop` asked for.
+/// `stop_grace_exceeds_daemon_shutdown_budget` pins the inequality.
 const STOP_GRACE: Duration = pidlock::DEFAULT_GRACE;
 
-/// How long to wait for an orphaned SSM agent to exit on SIGTERM before
-/// SIGKILL. The agent normally exits well under a second.
+/// How long to wait for an orphaned agent to exit after `SIGTERM`. The agent
+/// normally exits in well under a second.
 const AGENT_STOP_GRACE: Duration = Duration::from_secs(3);
 
-/// Run the full daemon lifecycle. Blocks until signal or agent exit.
+/// The `start` subcommand. Blocks until a signal arrives or the agent exits.
+/// The module doc gives the sequence and why its order matters.
 ///
-/// `owner_override` takes precedence over the owner file when non-empty; the
-/// lifecycle script uses this to pass the owner identifier explicitly so the
-/// daemon is not coupled to the owner file's cross-session read visibility.
-///
-/// Sequence:
-/// 1. Acquire PID lock (flock held until process exit)
-/// 2. Resolve region (used by cleanup even if the scoped body errors)
-/// 3. Scoped body (any early-return flows through the cleanup below):
-///    a. Register signal handlers
-///    b. Read resource metadata
-///    c. Save environment to /etc/environment (atomic, 0600)
-///    d. Start sshd (local-only side effect)
-///    e. Resolve owner — MUST run before any SSM call
-///    f. Create SSM activation + register agent (signal-aware)
-///    g. Run agent in foreground (blocks; signal triggers graceful shutdown)
-/// 4. Cleanup: deregister instance, stop sshd, release pidlock
+/// A non-empty `owner_override` (`--owner`) wins over the owner file. The
+/// lifecycle script passes it so the root daemon does not depend on reading
+/// a file that `sagemaker-user` wrote.
 pub async fn run_daemon(owner_override: Option<String>) -> Result<()> {
     tracing::info!("starting sagemaker-ssh daemon");
 
-    // Take the lock first: if a previous daemon is still alive, acquire
-    // SIGTERMs it and waits, so it stops its own agent and deregisters
-    // through its normal shutdown path instead of having the agent shot
-    // out from under it here.
+    // A live previous daemon gets SIGTERM here and runs its own shutdown
+    // (agent stop, deregistration) before this one continues.
     pidlock::acquire()?;
 
-    // An SSM agent left running by a hard-killed previous daemon must be
-    // gone before we touch its registration below.
+    // A hard-killed daemon can leave its agent running. Stop it before
+    // the stale registration is deregistered below.
     stop_orphaned_agent();
 
-    // Resolve region up front so it's available to cleanup below even if the
-    // scoped body returns early.
+    // Resolved outside the fallible block: cleanup needs it on every path.
     let region = aws::detect_region().unwrap_or_else(|| {
         tracing::warn!(
             default = aws::DEFAULT_REGION,
@@ -97,30 +92,19 @@ pub async fn run_daemon(owner_override: Option<String>) -> Result<()> {
     });
     tracing::info!(region = %region, "using AWS region");
 
-    // Build the SDK config once and reuse it for every AWS call (SSM
-    // CreateActivation, STS GetCallerIdentity, SageMaker DescribeDomain, SSM
-    // DeregisterManagedInstance). Each call previously rebuilt the credential
-    // provider chain and HTTP client from scratch; sharing one config cuts
-    // that startup work to a single round.
     let sdk_config = aws::load_sdk_config(&region).await;
 
-    // Everything fallible runs inside this block so `?` early-returns flow
-    // through the unconditional cleanup below. Without the scope, a pre-SSM
-    // error (resolve_owner, env::save_environment, sshd::start) would skip
-    // deregistration and `sshd::stop`.
+    // Every fallible step runs inside this block, so a `?` return still
+    // reaches the cleanup after it.
     let result: Result<()> = async {
-        // Register signal handlers early so SIGTERM during SSM activation or
-        // registration is caught by the selects inside run_daemon_inner.
         let mut sigterm =
             tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
         let mut sigint = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())?;
 
-        // A registration file left by a previous daemon that died without
-        // cleanup (SIGKILL, OOM, the pidlock escalation above) still names
-        // a live managed instance. Deregister it before creating a new
-        // activation so the restart does not leave a stale `mi-*` under the
-        // owner's tag. No-op when no registration file exists. Signal-aware
-        // so a stop during this wait still ends through the cleanup below.
+        // A daemon that died without cleanup (SIGKILL, OOM kill, the pidlock
+        // escalation) leaves a registration file that names a live managed
+        // instance. Deregister it so that a restart does not leave a stale
+        // `mi-*` under the owner's tag. No-op without a registration file.
         tokio::select! {
             biased;
             _ = sigterm.recv() => {
@@ -139,24 +123,20 @@ pub async fn run_daemon(owner_override: Option<String>) -> Result<()> {
             "detected SageMaker resource"
         );
 
-        // Save environment before sshd so SSH sessions inherit container env vars
+        // Before sshd, so the first SSH session already sees the variables.
         env::save_environment("/etc/environment")?;
-
-        // Start sshd (local-only; safe to run before owner resolution).
         sshd::start()?;
 
-        // Resolve owner AFTER env/sshd (both local-only) but BEFORE any SSM
-        // activation so a missing/empty identity never produces a zombie
-        // managed instance.
+        // Before any SSM call: an instance without a usable `SSHOwner` tag
+        // is registered but cannot be found.
         let owner = resolve_owner(owner_override)?;
 
         run_daemon_inner(&mut sigterm, &mut sigint, &sdk_config, &owner, &probe).await
     }
     .await;
 
-    // Unconditional cleanup for every exit path (success, error, signal).
-    // `deregister_instance` is a no-op if no registration file exists, so
-    // pre-SSM errors pay zero cost here.
+    // Cleanup for every exit path. Without a registration file,
+    // `deregister_instance` returns before it makes an AWS call.
     ssm::deregister_instance(&sdk_config).await;
     sshd::stop();
     pidlock::release();
@@ -165,8 +145,8 @@ pub async fn run_daemon(owner_override: Option<String>) -> Result<()> {
     result
 }
 
-/// Inner daemon loop: activation, registration, and foreground agent.
-/// All signal-aware; outer `run_daemon` handles unconditional cleanup.
+/// Activation, registration, and the foreground agent. Each step returns
+/// early on a signal; the caller's cleanup runs either way.
 async fn run_daemon_inner(
     sigterm: &mut tokio::signal::unix::Signal,
     sigint: &mut tokio::signal::unix::Signal,
@@ -174,9 +154,9 @@ async fn run_daemon_inner(
     owner: &str,
     probe: &metadata::Probe,
 ) -> Result<()> {
-    // Create activation. Signal received here leaves no registered instance
-    // (activation without registration = unused entitlement that expires
-    // naturally in 30 days), so outer `deregister_instance` is a no-op.
+    // A signal here leaves an activation but no managed instance. The
+    // unused activation expires after 24 hours (the CreateActivation
+    // default), so there is nothing to deregister.
     let activation = tokio::select! {
         biased;
         _ = sigterm.recv() => {
@@ -190,20 +170,14 @@ async fn run_daemon_inner(
         }
     };
 
-    // Region for the blocking `amazon-ssm-agent -register` subprocess. The
-    // SDK config carries it but the subprocess takes a CLI flag, so we read
-    // it back out of the config rather than threading the &str separately.
+    // The `-register` subprocess takes the region as a flag.
     let region_for_reg = sdk_config
         .region()
         .map(|r| r.as_ref().to_string())
         .unwrap_or_else(|| aws::DEFAULT_REGION.to_string());
 
-    // Register the SSM agent. `amazon-ssm-agent -register` is a blocking
-    // subprocess, so it runs inside spawn_blocking. If a signal arrives
-    // while the subprocess is mid-flight, we cannot cleanly cancel it; the
-    // safest thing is to wait up to 30s for it to settle so that if a
-    // managed instance _was_ created (the registration file will exist),
-    // outer cleanup can deregister it.
+    // `-register` blocks, so it runs on the blocking pool. See
+    // `REGISTRATION_SETTLE` for what a signal does while it runs.
     let code = activation.code.clone();
     let id = activation.id.clone();
     let reg_handle =
@@ -214,16 +188,18 @@ async fn run_daemon_inner(
         biased;
         _ = sigterm.recv() => {
             tracing::warn!(
-                "SIGTERM during SSM registration; waiting up to 30s for subprocess to settle so outer cleanup can deregister"
+                settle_secs = REGISTRATION_SETTLE.as_secs(),
+                "SIGTERM during SSM registration; waiting for the subprocess so cleanup can deregister"
             );
-            let _ = tokio::time::timeout(Duration::from_secs(30), &mut reg_handle).await;
+            let _ = tokio::time::timeout(REGISTRATION_SETTLE, &mut reg_handle).await;
             anyhow::bail!("SIGTERM received during SSM registration");
         }
         _ = sigint.recv() => {
             tracing::warn!(
-                "SIGINT during SSM registration; waiting up to 30s for subprocess to settle"
+                settle_secs = REGISTRATION_SETTLE.as_secs(),
+                "SIGINT during SSM registration; waiting for the subprocess so cleanup can deregister"
             );
-            let _ = tokio::time::timeout(Duration::from_secs(30), &mut reg_handle).await;
+            let _ = tokio::time::timeout(REGISTRATION_SETTLE, &mut reg_handle).await;
             anyhow::bail!("SIGINT received during SSM registration");
         }
         r = &mut reg_handle => {
@@ -231,16 +207,15 @@ async fn run_daemon_inner(
         }
     }
 
-    // Foreground agent: blocks until signal or agent exits.
     run_agent_foreground(sigterm, sigint).await
 }
 
-/// Spawn amazon-ssm-agent and block until it exits or a signal is received.
+/// Run the agent as a child and wait for it to exit or for a signal.
 ///
-/// On signal: send SIGTERM, wait up to 10s for graceful shutdown, escalate
-/// to SIGKILL if the child is still alive. Returning from this function
-/// guarantees the child is no longer running, so outer cleanup
-/// (`deregister_instance`) does not race against the agent's own shutdown.
+/// On a signal: `SIGTERM` the agent, wait `AGENT_SHUTDOWN_GRACE`, then
+/// `SIGKILL`. When this returns, the agent has exited (or was killed and
+/// had `AGENT_REAP_GRACE` to be reaped), so deregistration does not run
+/// while the agent is still connected.
 async fn run_agent_foreground(
     sigterm: &mut tokio::signal::unix::Signal,
     sigint: &mut tokio::signal::unix::Signal,
@@ -255,20 +230,13 @@ async fn run_agent_foreground(
     };
 
     let child_pid = child.id();
-    // Linux's `kernel.pid_max` defaults to ~4 million and never approaches
-    // i32::MAX, so this conversion cannot realistically fail. Keep the
-    // checked variant anyway; a panic from `as i32` truncation if the
-    // kernel ever ships a wider PID type would be far more confusing than
-    // a typed error on a documented impossibility.
-    let child_pid_i32 = i32::try_from(child_pid)
-        .context("SSM agent PID exceeds i32::MAX (kernel pid_max misconfiguration)")?;
+    // Cannot fail on Linux: PIDs are at most PID_MAX_LIMIT (2^22). Checked
+    // instead of `as i32` so that a violation is an error, not a wrong PID.
+    let child_pid_i32 = i32::try_from(child_pid).context("SSM agent PID exceeds i32::MAX")?;
     tracing::info!(pid = child_pid, "SSM agent started");
 
-    // Move `child` into spawn_blocking but retain the JoinHandle so we can
-    // keep waiting on it after the signal-triggered shutdown branch fires.
-    // Without this, cleanup (deregister, sshd::stop, pidlock::release) would
-    // race the SSM agent's own graceful shutdown and potentially run while
-    // the child is still registered.
+    // The handle is kept so the shutdown path below can keep waiting on the
+    // same child after the select has returned.
     let mut wait_handle = {
         let mut child = child;
         tokio::task::spawn_blocking(move || child.wait())
@@ -289,8 +257,8 @@ async fn run_agent_foreground(
         pid = child_pid,
         "requesting SSM agent shutdown"
     );
-    // ESRCH (if the child already exited between the select and this kill)
-    // is ignored; the wait below observes the exit either way.
+    // If the child already exited, this signals its zombie, or, once the
+    // blocking `wait` has reaped it, a free PID. The error is ignored.
     let _ = kill(Pid::from_raw(child_pid_i32), Signal::SIGTERM);
 
     match tokio::time::timeout(AGENT_SHUTDOWN_GRACE, &mut wait_handle).await {
@@ -309,7 +277,6 @@ async fn run_agent_foreground(
                 grace_secs = AGENT_SHUTDOWN_GRACE.as_secs(),
                 "SSM agent did not exit within the grace period, escalating to SIGKILL"
             );
-            // ESRCH is harmless if the child exited during the 10s window.
             let _ = kill(Pid::from_raw(child_pid_i32), Signal::SIGKILL);
             let _ = tokio::time::timeout(AGENT_REAP_GRACE, wait_handle).await;
         }
@@ -318,34 +285,29 @@ async fn run_agent_foreground(
     Ok(())
 }
 
-/// Command for the foreground SSM agent, with `START_SSH=false` pinned in the
-/// child environment. SSM session shells inherit the agent's environment
-/// directly (no pam_env, no /etc/environment pass), and the LCC launches this
-/// daemon with `START_SSH=true`; a session inheriting `true` would re-trigger
-/// any image hook keyed on it, and the re-entered daemon's pidlock acquire
-/// would SIGTERM the live one. The env pin replaces the process-wide
-/// `set_var("START_SSH", "false")` that `save_environment` used to perform,
-/// which is unsafe in edition 2024.
+/// The foreground agent, with `START_SSH=false` in its environment.
+///
+/// SSM session shells inherit the agent's environment directly, without
+/// `pam_env`. The daemon itself may run with `START_SSH=true`. A session
+/// that inherited `true` could trigger an image hook that starts a second
+/// daemon, and that daemon's `pidlock::acquire` would `SIGTERM` this one.
 fn agent_command() -> std::process::Command {
     let mut cmd = std::process::Command::new("amazon-ssm-agent");
     cmd.env("START_SSH", "false");
     cmd
 }
 
-/// Stop all managed processes. Called by the external `stop` subcommand.
+/// The `stop` subcommand.
 ///
-/// Async so that `ssm::deregister_instance` can run. Without it, repeated
-/// stop/start cycles would accumulate orphan managed instances in AWS.
+/// Taking the lock sends `SIGTERM` to a live daemon and waits for it to
+/// exit, so the daemon runs its own shutdown. `stop` does not
+/// kill the agent directly: the daemon would then see an unexpected agent
+/// exit, and both processes would deregister the same instance.
+///
+/// The steps after the lock repeat the daemon's cleanup for a daemon that
+/// was already dead or had to be killed.
 pub async fn stop_all() -> Result<()> {
     tracing::info!("stopping sagemaker-ssh");
-    // Taking the pidlock SIGTERMs a live daemon and waits for it to exit,
-    // so the daemon runs its own shutdown (agent SIGTERM, deregister, sshd
-    // stop) and exits 0. Killing the agent directly instead made the daemon
-    // log "SSM agent exited unexpectedly" and exit 1 on every clean stop,
-    // with both processes racing to deregister the same instance. The wait
-    // is longer than the daemon's own shutdown budget so a slow agent never
-    // gets the daemon SIGKILLed mid-cleanup. The steps below remain for a
-    // daemon that was already dead or had to be killed.
     pidlock::acquire_within(STOP_GRACE)?;
     stop_orphaned_agent();
     let region = aws::detect_region().unwrap_or_else(|| aws::DEFAULT_REGION.to_string());
@@ -357,11 +319,8 @@ pub async fn stop_all() -> Result<()> {
     Ok(())
 }
 
-/// Stop any SSM agent process that outlived its daemon: SIGTERM, wait up to
-/// `AGENT_STOP_GRACE`, then SIGKILL. Returns once no agent process remains,
-/// so deregistration never races a still-running agent. Exact-comm match
-/// against the kernel-truncated agent name; see `AGENT_COMM` for the
-/// substring hazard this avoids relative to `pkill -f`.
+/// Stop an agent that outlived its daemon: `SIGTERM`, wait up to
+/// `AGENT_STOP_GRACE`, then `SIGKILL`. Matches by `AGENT_COMM`.
 fn stop_orphaned_agent() {
     if !agent_process_running() {
         tracing::debug!("no SSM agent process running");
@@ -390,7 +349,6 @@ fn stop_orphaned_agent() {
     tracing::info!("SSM agent stopped");
 }
 
-/// Exact-comm check for a running SSM agent process.
 fn agent_process_running() -> bool {
     std::process::Command::new("pgrep")
         .args(["-x", AGENT_COMM])
@@ -399,7 +357,8 @@ fn agent_process_running() -> bool {
         .is_ok_and(|s| s.success())
 }
 
-/// Check health of sshd and SSM agent. Returns error if either is not running.
+/// The `status` subcommand. Prints the state of `sshd` and the agent, and the
+/// managed instance ID if registered. Returns an error if either is down.
 pub fn health_check() -> Result<()> {
     let sshd_ok = is_process_running("sshd");
     let agent_ok = is_process_running("amazon-ssm-agent");
@@ -410,9 +369,6 @@ pub fn health_check() -> Result<()> {
         if agent_ok { "running" } else { "stopped" }
     );
 
-    // Print instance ID if registered. `read_to_string` returns Err(NotFound)
-    // when the file is missing, so a separate `exists()` would only add a
-    // redundant stat() and a TOCTOU window between the check and the read.
     if let Ok(content) = std::fs::read_to_string("/var/lib/amazon/ssm/registration")
         && let Ok(json) = serde_json::from_str::<serde_json::Value>(&content)
         && let Some(id) = json.get("ManagedInstanceID").and_then(|v| v.as_str())
@@ -431,26 +387,21 @@ pub fn health_check() -> Result<()> {
     }
 }
 
-/// Check whether a process named `name` is running.
+/// Whether a process named `name` is running.
 ///
-/// Linux truncates `/proc/PID/comm` to 15 bytes (`TASK_COMM_LEN - 1`), so a
-/// naive `pgrep -x amazon-ssm-agent` (16 chars) never matches and
-/// `health_check` would always report `ssm-agent: stopped` — silently lying.
-/// For names that fit in `comm` we keep the exact-match against comm; for
-/// longer names we match against the full command line, anchored on a path
-/// boundary so `vim amazon-ssm-agent.log` doesn't false-match.
+/// A name that fits in `comm` (15 bytes) is matched exactly against `comm`.
+/// A longer name can never equal its truncated `comm`, so it is matched
+/// as a whole path component anywhere in the command line: `(^|/)name($| )`
+/// matches `/usr/bin/amazon-ssm-agent` and not `vim amazon-ssm-agent.log`.
+/// It also matches `less /usr/bin/amazon-ssm-agent`, which is acceptable
+/// for a health report.
 fn is_process_running(name: &str) -> bool {
-    // Linux's comm limit is 15 visible bytes; macOS is similar. Use 15 as
-    // the threshold for both since this binary only ships on Linux.
     const COMM_MAX: usize = 15;
 
     let mut cmd = std::process::Command::new("pgrep");
     if name.len() <= COMM_MAX {
         cmd.args(["-x", name]);
     } else {
-        // (^|/)<name>($| ) — name appears as the executable basename,
-        // optionally with a path prefix, and either ends the command line
-        // or is followed by an argument-separating space.
         let pattern = format!("(^|/){name}($| )");
         cmd.arg("-f").arg(pattern);
     }
@@ -459,20 +410,16 @@ fn is_process_running(name: &str) -> bool {
         .is_ok_and(|s| s.success())
 }
 
-/// Resolve the owner identity, preferring the CLI override over the file.
+/// Resolve the owner: a non-empty `--owner` value, else the owner file.
 ///
-/// Errors are actionable — they include the path, effective uid, and
-/// resolution source so a crash loop in CloudWatch Logs points straight at
-/// the cause (the historical silent `"unknown"` fallback hid all of this).
+/// There is no fallback value. A placeholder owner registers an instance
+/// that nobody can find, so a missing owner is an error. The error names
+/// the path and the effective UID, so the log shows why the read failed.
 fn resolve_owner(owner_override: Option<String>) -> Result<String> {
     resolve_owner_at(owner_override, owner::OWNER_FILE)
 }
 
-/// Testable core of `resolve_owner` that accepts the owner-file path.
-/// Production code always calls the zero-path wrapper above; the
-/// `pub(crate)` visibility exists so the cross-module bridge test in
-/// `ssm::tests` can prove that the value resolved here lands verbatim in
-/// the `SSHOwner` SSM tag.
+/// `resolve_owner` with the owner-file path as a parameter, for tests.
 pub(crate) fn resolve_owner_at(owner_override: Option<String>, path: &str) -> Result<String> {
     if let Some(o) = owner_override
         && !o.trim().is_empty()
@@ -503,13 +450,8 @@ pub(crate) fn resolve_owner_at(owner_override: Option<String>, path: &str) -> Re
 mod tests {
     use super::*;
 
-    /// Pin the kernel's `TASK_COMM_LEN - 1` truncation invariant for the
-    /// agent name. The agent binary is `amazon-ssm-agent` (16 bytes), the
-    /// kernel writes a 15-byte prefix to `/proc/PID/comm`, and our `pkill
-    /// -x` cleanup must match that 15-byte form. A future contributor
-    /// "fixing" `AGENT_COMM` to the full 16-byte name would silently
-    /// break cleanup (no PID's comm could ever equal the 16-byte string),
-    /// and this test fails loudly the moment they try.
+    /// No process's `comm` can equal the 16-byte name, so a "fixed"
+    /// `AGENT_COMM` would make `pkill -x` match nothing.
     #[test]
     fn agent_comm_matches_kernel_truncation() {
         const FULL_AGENT_NAME: &str = "amazon-ssm-agent";
@@ -518,10 +460,8 @@ mod tests {
         assert_eq!(AGENT_COMM, &FULL_AGENT_NAME[..15]);
     }
 
-    /// `stop` must outlast the daemon's own worst-case shutdown (agent
-    /// SIGTERM wait, SIGKILL reap, deregistration attempt) with room for
-    /// `service ssh stop`, or it SIGKILLs a daemon mid-cleanup. Asserting
-    /// the relationship, not the literal, so the budgets cannot drift apart.
+    /// Asserts the inequality, not the literal values, so the budgets
+    /// cannot drift apart.
     #[test]
     fn stop_grace_exceeds_daemon_shutdown_budget() {
         let daemon_worst_case =
@@ -536,9 +476,6 @@ mod tests {
         );
     }
 
-    /// Pin the re-entry guard: SSM session shells inherit the agent's
-    /// environment verbatim, so the agent child must carry START_SSH=false
-    /// even though the daemon itself was launched with START_SSH=true.
     #[test]
     fn agent_command_pins_start_ssh_false() {
         let cmd = agent_command();
@@ -568,8 +505,6 @@ mod tests {
 
     #[test]
     fn resolve_owner_empty_cli_override_falls_through_to_file() {
-        // Hermetic — point at a path guaranteed not to exist so we always
-        // exercise the file-error branch regardless of the host environment.
         let err = resolve_owner_at(
             Some("   ".to_string()),
             "/nonexistent/sandbox/.sm-ssh-owner",

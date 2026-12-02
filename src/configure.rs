@@ -1,12 +1,6 @@
-//! SSH and SSM agent configuration.
-//!
-//! Patches sshd_config, writes SSM agent JSON config, creates sudoers for
-//! ssm-user, and sets up the authorized_keys directory. All operations are
-//! file writes — no network access, no apt-get, no package installation.
-//!
-//! The `authorized_keys.d/` directory is where laptop-side tooling drops SSH
-//! public keys via SSM RunCommand before rebuilding `/etc/ssh/authorized_keys`
-//! (the path set in sshd_config). See the README's "Connecting" section.
+//! The `configure` subcommand: patch `sshd_config`, write the SSM agent
+//! config and two sudoers files, create `/etc/ssh/authorized_keys.d/`.
+//! Local file writes only: no network, no package installation.
 
 use std::io::Write;
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
@@ -14,14 +8,31 @@ use std::path::Path;
 
 use anyhow::{Context, Result};
 
-/// Idempotency marker. Matches sagemaker-ssh-helper's path so existing
-/// Dockerfiles that check for this file continue to work.
+/// Written last; `apply` does nothing when it exists. The same path as
+/// sagemaker-ssh-helper, so images that check for it keep working.
 const MARKER_FILE: &str = "/opt/sagemaker-ssh-helper/.ssh-configured";
 
-/// Apply the full SSH configuration. Idempotent — skips if marker file exists.
-///
-/// Writes to: `/etc/ssh/sshd_config`, `/etc/amazon/ssm/amazon-ssm-agent.json`,
-/// `/etc/sudoers.d/ssm-agent-users`, `/etc/ssh/authorized_keys.d/`.
+/// Sudoers line that keeps the credential and region variables through
+/// `sudo`. Studio sets `AWS_CONTAINER_CREDENTIALS_RELATIVE_URI`; a lifecycle
+/// script may set the `_FULL_URI` form. Without `env_keep`, `env_reset`
+/// removes them and `sudo sagemaker-ssh start` has no AWS credentials.
+const ENV_KEEP_SUDOERS: &str = "Defaults env_keep += \"AWS_CONTAINER_CREDENTIALS_FULL_URI AWS_CONTAINER_CREDENTIALS_RELATIVE_URI AWS_REGION AWS_DEFAULT_REGION\"\n";
+
+/// Agent config. `ShareCreds` makes the agent write its role credentials
+/// (the execution role, through the activation) to root's shared
+/// credentials file, as profile `ssm`.
+fn ssm_agent_config() -> serde_json::Value {
+    serde_json::json!({
+        "Profile": {
+            "ShareCreds": true,
+            "ShareProfile": "ssm",
+            "ForceUpdateCreds": false,
+            "KeyAutoRotateDays": 0
+        }
+    })
+}
+
+/// Run every step, then write the marker. A no-op if the marker exists.
 pub fn apply() -> Result<()> {
     if Path::new(MARKER_FILE).exists() {
         tracing::info!("already configured (marker exists), skipping");
@@ -41,7 +52,6 @@ pub fn apply() -> Result<()> {
     Ok(())
 }
 
-/// Read sshd_config, apply security patches, write it back.
 fn apply_sshd_config() -> Result<()> {
     tracing::debug!("reading /etc/ssh/sshd_config");
     let input = std::fs::read_to_string("/etc/ssh/sshd_config")
@@ -53,28 +63,19 @@ fn apply_sshd_config() -> Result<()> {
     Ok(())
 }
 
-/// Write the SSM agent JSON config that enables credential sharing with SSH sessions.
 fn write_ssm_agent_config() -> Result<()> {
     let dir = "/etc/amazon/ssm";
     std::fs::create_dir_all(dir).context("failed to create /etc/amazon/ssm")?;
-
-    let config = serde_json::json!({
-        "Profile": {
-            "ShareCreds": true,
-            "ShareProfile": "ssm",
-            "ForceUpdateCreds": false,
-            "KeyAutoRotateDays": 0
-        }
-    });
     std::fs::write(
         format!("{dir}/amazon-ssm-agent.json"),
-        serde_json::to_string_pretty(&config).context("failed to serialize SSM agent config")?,
+        serde_json::to_string_pretty(&ssm_agent_config())
+            .context("failed to serialize SSM agent config")?,
     )
     .context("failed to write /etc/amazon/ssm/amazon-ssm-agent.json")
 }
 
-/// Grant ssm-user passwordless sudo. Required by SSM Session Manager — the
-/// agent creates sessions as ssm-user and expects sudo capability.
+/// Passwordless sudo for `ssm-user`, the account Session Manager creates
+/// sessions as.
 fn write_ssm_user_sudoers() -> Result<()> {
     write_sudoers_validated(
         "/etc/sudoers.d/ssm-agent-users",
@@ -82,27 +83,19 @@ fn write_ssm_user_sudoers() -> Result<()> {
     )
 }
 
-/// Preserve AWS credential env vars through sudo so `sudo sagemaker-ssh start`
-/// can reach the SageMaker container metadata endpoint.
-///
-/// SageMaker injects `AWS_CONTAINER_CREDENTIALS_RELATIVE_URI` into the
-/// container; a lifecycle script may also derive the `_FULL_URI` form. Without
-/// `env_keep`, sudo's default `env_reset` strips both, and the AWS SDK in the
-/// daemon has no credentials for SSM activation.
 fn write_env_keep_sudoers() -> Result<()> {
-    write_sudoers_validated(
-        "/etc/sudoers.d/sagemaker-ssh-env-keep",
-        "Defaults env_keep += \"AWS_CONTAINER_CREDENTIALS_FULL_URI AWS_CONTAINER_CREDENTIALS_RELATIVE_URI AWS_REGION AWS_DEFAULT_REGION\"\n",
-    )
+    write_sudoers_validated("/etc/sudoers.d/sagemaker-ssh-env-keep", ENV_KEEP_SUDOERS)
 }
 
-/// Write a sudoers file atomically after validating it with `visudo -cf`.
+/// Install a sudoers file only if `visudo -cf` accepts it.
 ///
-/// A malformed sudoers file makes sudo refuse to run, which on SageMaker
-/// containers is unrecoverable without console access. Writing to
-/// `{path}.sagemaker-ssh.tmp` at mode 0440 (sudo's recommended mode), running
-/// `visudo -cf` against the tempfile, and only renaming into place on success
-/// means a bad configuration never touches the live path.
+/// One invalid file under `/etc/sudoers.d` can make every `sudo` fail, and
+/// a Studio container has no console to repair it from. The content goes to
+/// a tempfile at 0440, `visudo` checks the tempfile, and `rename` (atomic
+/// on one filesystem) puts it in place.
+///
+/// `#includedir` skips file names that contain a `.`, so `path` must have
+/// none, and sudo ignores the `.tmp` file while it exists.
 fn write_sudoers_validated(path: &str, content: &str) -> Result<()> {
     let tmp_path = format!("{path}.sagemaker-ssh.tmp");
     {
@@ -119,8 +112,8 @@ fn write_sudoers_validated(path: &str, content: &str) -> Result<()> {
             .context(format!("failed to fsync {tmp_path}"))?;
     }
 
-    // Force 0440 even if the tempfile pre-existed (stale from a prior crash);
-    // OpenOptions::mode only applies on create.
+    // `mode` applies only when `open` creates the file; a tempfile left by
+    // a crash keeps its old mode.
     std::fs::set_permissions(&tmp_path, std::fs::Permissions::from_mode(0o440))
         .context(format!("failed to chmod 0440 on {tmp_path}"))?;
 
@@ -139,16 +132,13 @@ fn write_sudoers_validated(path: &str, content: &str) -> Result<()> {
     std::fs::rename(&tmp_path, path).context(format!("failed to rename {tmp_path} to {path}"))
 }
 
-/// Create the directory where laptop-side tooling deposits SSH public keys.
-///
-/// A key-upload RunCommand writes one file per key here and rebuilds
-/// `/etc/ssh/authorized_keys` from the directory.
+/// One file per public key goes here; the key-upload command concatenates
+/// them into `/etc/ssh/authorized_keys`, the file `sshd` reads.
 fn create_authorized_keys_dir() -> Result<()> {
     std::fs::create_dir_all("/etc/ssh/authorized_keys.d")
         .context("failed to create /etc/ssh/authorized_keys.d")
 }
 
-/// Write the idempotency marker so subsequent calls to `apply()` are no-ops.
 fn write_marker() -> Result<()> {
     if let Some(parent) = Path::new(MARKER_FILE).parent() {
         std::fs::create_dir_all(parent).context("failed to create marker file parent directory")?;
@@ -156,54 +146,41 @@ fn write_marker() -> Result<()> {
     std::fs::write(MARKER_FILE, "configured\n").context("failed to write marker file")
 }
 
-/// Transform an sshd_config string by replacing security-relevant directives.
+/// Remove every active line for the directives below, then append them.
 ///
-/// sshd uses first-match semantics, so simply appending wouldn't override an
-/// existing `PermitRootLogin no`. Instead we strip existing instances of the
-/// directives we manage, then append our hardened block at the end.
+/// For most keywords `sshd` uses the first value it reads, so appending
+/// alone would not override an earlier `PermitRootLogin no`. Removing our
+/// own marker comment too makes the function idempotent.
 ///
-/// Directives set:
-/// - `PermitRootLogin prohibit-password` — SSM sessions arrive as root, and
-///   root may authenticate by key only, even if another directive re-enables
-///   password or keyboard-interactive auth
-/// - `AuthorizedKeysFile /etc/ssh/authorized_keys` — centralized key management
-/// - `ClientAliveInterval 15` + `ClientAliveCountMax 8` — probe every 15s, give
-///   up after 8 unanswered probes (120s). These two are a pair and must be read
-///   together: `ClientAliveCountMax` defaults to 3, so setting only the interval
-///   silently yields a 45s tolerance.
-///
-///   120s is chosen to sit *above* the client's own tolerance, which is 90s
-///   (a client using `ServerAliveInterval 30` x `ServerAliveCountMax 3`). The
-///   client must be the side that decides a connection is dead; if sshd gives
-///   up first, a brief network interruption tears down a session the client
-///   would have recovered. Raising the client's tolerance requires raising
-///   this to stay above it.
-/// - `PasswordAuthentication no` — key-only auth, defense in depth
-/// - `AuthenticationMethods publickey` — only pubkey auth can succeed. A base
-///   image that ships keyboard-interactive enabled would otherwise still allow
-///   password auth through PAM despite `PasswordAuthentication no`.
-/// - `KbdInteractiveAuthentication no` + `ChallengeResponseAuthentication no`
-///   — a second control for the same path. Both names are needed: before 8.7
-///   they are separate settings, and `ChallengeResponseAuthentication`
-///   defaults to `yes` and re-enables keyboard-interactive. sshd 7.6+ accepts
-///   both names; on 8.7+ the second is a deprecated alias.
-///
-/// The marker comment (`# sagemaker-ssh configuration`) is stripped on re-apply
-/// to ensure idempotency.
+/// - `PermitRootLogin prohibit-password`: developers log in as root
+///   through the SSM tunnel; root may log in with a key only.
+/// - `AuthorizedKeysFile /etc/ssh/authorized_keys`: one root-owned key file.
+/// - `ClientAliveInterval 15`, `ClientAliveCountMax 8`: a probe every 15 s,
+///   disconnect after 8 unanswered (120 s). Set as a pair: the count
+///   defaults to 3, so the interval alone gives 45 s. 120 s must stay above
+///   the client's tolerance (`ServerAliveInterval 30` x `ServerAliveCountMax
+///   3` = 90 s), so the client is the side that decides a connection is
+///   dead; otherwise a short network interruption ends a session the client
+///   would keep.
+/// - `PasswordAuthentication no`.
+/// - `AuthenticationMethods publickey`: only public-key auth can succeed,
+///   which also blocks password auth through PAM keyboard-interactive.
+/// - `KbdInteractiveAuthentication no`, `ChallengeResponseAuthentication no`:
+///   the same path closed a second time. Before OpenSSH 8.7 these are
+///   separate settings and the second defaults to `yes`; from 8.7 it is a
+///   deprecated alias. sshd 7.6 and later accepts both.
 pub fn patch_sshd_config(input: &str) -> String {
     let filtered: Vec<&str> = input
         .lines()
         .filter(|line| {
             let trimmed = line.trim_start();
-            // Remove our own marker comment for idempotency
             if trimmed == "# sagemaker-ssh configuration" {
                 return false;
             }
-            // Preserve all other comments (including commented-out directives)
+            // Comments stay, including commented-out directives.
             if trimmed.starts_with('#') {
                 return true;
             }
-            // Strip active directives we manage
             !trimmed.starts_with("PermitRootLogin")
                 && !trimmed.starts_with("AuthorizedKeysFile")
                 && !trimmed.starts_with("ClientAliveInterval")
@@ -311,7 +288,6 @@ PermitRootLogin no";
     fn patch_includes_all_hardened_directives() {
         let result = patch_sshd_config("");
         let lines: Vec<&str> = result.lines().collect();
-        // Verify exact set — catch if someone adds/removes a directive
         let directives: Vec<&str> = lines
             .iter()
             .filter(|l| !l.starts_with('#') && !l.is_empty())
@@ -332,9 +308,6 @@ PermitRootLogin no";
         );
     }
 
-    /// Keyboard-interactive auth under either name would allow password auth
-    /// through PAM on an image that ships it enabled. Both names must be
-    /// replaced with `no`: before 8.7 they are separate settings.
     #[test]
     fn patch_disables_keyboard_interactive_under_both_names() {
         let input = "\
@@ -354,16 +327,8 @@ ChallengeResponseAuthentication yes";
         assert!(result.contains("ChallengeResponseAuthentication no"));
     }
 
-    /// The server's keepalive tolerance must exceed the client's, so the
-    /// client is the side that decides a connection is dead. A client using
-    /// `ServerAliveInterval 30` x `ServerAliveCountMax 3` tolerates 90s of
-    /// silence. If sshd gives up
-    /// first, a brief network interruption kills a session the client would
-    /// have recovered — which is exactly the mid-session-drop bug this pair
-    /// of directives was added to fix.
-    ///
-    /// If the client's tolerance changes, this constant and the emitted
-    /// `ClientAliveCountMax` must move with it.
+    /// See `patch_sshd_config`. If the client's tolerance changes, change
+    /// `CLIENT_TOLERANCE_SECS` and the emitted directives with it.
     #[test]
     fn server_keepalive_tolerance_exceeds_client_tolerance() {
         const CLIENT_TOLERANCE_SECS: u32 = 90;
@@ -394,7 +359,6 @@ ChallengeResponseAuthentication yes";
 
     #[test]
     fn patch_does_not_strip_unrelated_password_directives() {
-        // "PasswordAuthentication" should be stripped but "PermitEmptyPasswords" should not
         let input = "PermitEmptyPasswords no\nPasswordAuthentication yes";
         let result = patch_sshd_config(input);
         assert!(
@@ -408,16 +372,8 @@ ChallengeResponseAuthentication yes";
     }
 
     #[test]
-    fn ssm_agent_config_is_valid_json() {
-        let config = serde_json::json!({
-            "Profile": {
-                "ShareCreds": true,
-                "ShareProfile": "ssm",
-                "ForceUpdateCreds": false,
-                "KeyAutoRotateDays": 0
-            }
-        });
-        let serialized = serde_json::to_string_pretty(&config).unwrap();
+    fn ssm_agent_config_shares_credentials() {
+        let serialized = serde_json::to_string_pretty(&ssm_agent_config()).unwrap();
         let parsed: serde_json::Value = serde_json::from_str(&serialized).unwrap();
         assert_eq!(parsed["Profile"]["ShareCreds"], true);
         assert_eq!(parsed["Profile"]["ShareProfile"], "ssm");
@@ -427,36 +383,22 @@ ChallengeResponseAuthentication yes";
 
     #[test]
     fn env_keep_sudoers_preserves_required_vars() {
-        let content = "Defaults env_keep += \"AWS_CONTAINER_CREDENTIALS_FULL_URI AWS_CONTAINER_CREDENTIALS_RELATIVE_URI AWS_REGION AWS_DEFAULT_REGION\"\n";
-        // Verify all four env vars are in the sudoers line
+        let content = ENV_KEEP_SUDOERS;
         assert!(content.contains("AWS_CONTAINER_CREDENTIALS_FULL_URI"));
         assert!(content.contains("AWS_CONTAINER_CREDENTIALS_RELATIVE_URI"));
         assert!(content.contains("AWS_REGION"));
         assert!(content.contains("AWS_DEFAULT_REGION"));
-        // Verify it's a valid sudoers Defaults line
         assert!(content.starts_with("Defaults env_keep"));
         assert!(content.ends_with('\n'));
     }
 
     #[test]
     fn marker_file_path_is_backward_compatible() {
-        // The marker path must match sagemaker-ssh-helper for existing Dockerfiles
         assert_eq!(MARKER_FILE, "/opt/sagemaker-ssh-helper/.ssh-configured");
     }
 
-    // ---------- property tests for patch_sshd_config ----------
-    //
-    // The handwritten cases above pin specific shapes (existing directives,
-    // comments, empty input). These properties guard the contract over an
-    // arbitrary input string drawn from a permissive grammar, so an edge
-    // case the human cases miss can't sneak through.
-
-    /// Helper for proptest: return how many lines in `s` start with
-    /// `directive ` (with the trailing space). Trailing space avoids false
-    /// matches on prefix collisions like `PasswordAuthentication`
-    /// vs. `PermitEmptyPasswords` — `starts_with("Password")` would match
-    /// both. Includes only non-comment lines.
-    #[cfg(test)]
+    /// Active (non-comment) lines that start with `directive` and a space.
+    /// The space keeps `PermitRootLogin` from matching `PermitRootLoginX`.
     fn count_active_directive(haystack: &str, directive: &str) -> usize {
         haystack
             .lines()
@@ -468,11 +410,8 @@ ChallengeResponseAuthentication yes";
     }
 
     proptest::proptest! {
-        /// Idempotent: patching twice equals patching once. Without this
-        /// the marker comment, the managed directives, or trailing newlines
-        /// could accumulate on each `apply()` re-entry. Strategy generates
-        /// arbitrary text; UTF-8 surrogates and embedded NULs are excluded
-        /// because real sshd_config files are ASCII.
+        // `[\PC]` excludes control characters, newline included, so each
+        // generated input is a single line.
         #[test]
         fn patch_is_idempotent_for_arbitrary_input(s in r"[\PC]{0,500}") {
             let once = patch_sshd_config(&s);
@@ -480,11 +419,8 @@ ChallengeResponseAuthentication yes";
             proptest::prop_assert_eq!(once, twice);
         }
 
-        /// Each of the hardened directives appears exactly once after
-        /// patching, regardless of how many times it appeared in the input.
-        /// This is the contract the daemon depends on — sshd uses
-        /// first-match semantics, so two `PermitRootLogin` lines would let
-        /// a stale `no` win over the appended `yes`.
+        /// With two `PermitRootLogin` lines, sshd would use the first,
+        /// which could be a stale `no` instead of `prohibit-password`.
         #[test]
         fn patch_emits_each_managed_directive_exactly_once(s in r"[\PC]{0,500}") {
             let result = patch_sshd_config(&s);
@@ -507,17 +443,12 @@ ChallengeResponseAuthentication yes";
             }
         }
 
-        /// Unrelated comments are preserved. We construct an input where a
-        /// comment line is randomly placed alongside arbitrary surrounding
-        /// content, and assert the comment survives — sshd_config files
-        /// often contain audit-relevant comments operators rely on.
         #[test]
         fn patch_preserves_unrelated_comments(
             prefix in r"[a-zA-Z0-9 \t]{0,80}",
             comment in r"[a-zA-Z0-9 ]{1,40}",
             suffix in r"[a-zA-Z0-9 \t]{0,80}",
         ) {
-            // Skip if the random comment text would collide with our marker.
             proptest::prop_assume!(comment.trim() != "sagemaker-ssh configuration");
             let comment_line = format!("# {}", comment.trim());
             let input = format!("{prefix}\n{comment_line}\n{suffix}");

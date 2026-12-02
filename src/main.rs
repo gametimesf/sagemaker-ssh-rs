@@ -1,28 +1,25 @@
-//! sagemaker-ssh: SSH daemon for AWS SageMaker containers.
+//! sagemaker-ssh: SSH into a SageMaker Studio container over SSM Session
+//! Manager.
 //!
-//! Provides SSH access to SageMaker Studio containers via AWS Systems
-//! Manager (SSM) Session Manager.
-//! Replaces the Python/bash `sagemaker-ssh-helper` with a single static binary.
+//! This binary does not serve SSH itself. It configures and supervises
+//! OpenSSH `sshd` and `amazon-ssm-agent`, and registers the container as an
+//! SSM managed instance. It replaces the container side of
+//! sagemaker-ssh-helper.
 //!
-//! # Subcommands
+//! - `configure`: patch `sshd_config`, write the agent config and sudoers.
+//! - `set-owner`: write the owner file.
+//! - `start`: the daemon. See `daemon` for the sequence.
+//! - `stop`, `status`: stop the daemon, report its health.
 //!
-//! - `configure` — patch sshd_config, write SSM agent config, create sudoers
-//! - `set-owner` — record the owner identifier for this instance
-//! - `start` — launch sshd, create SSM activation, register + run agent
-//! - `stop` / `status` — process management
-//!
-//! # Logging
-//!
-//! Set `RUST_LOG=sagemaker_ssh=debug` for verbose diagnostic output.
-//! All log lines use structured tracing fields for CloudWatch Logs Insights queries.
+//! Logs are `tracing` events with structured fields.
+//! `RUST_LOG=sagemaker_ssh=debug` enables debug output.
 
-// All Unix syscalls (kill, flock, dup2, geteuid) go through std or the nix
-// crate's safe wrappers; keep it that way.
+// kill, flock, dup2, and geteuid all go through std or nix safe wrappers.
 #![forbid(unsafe_code)]
 
-mod daemon;
 mod aws;
 mod configure;
+mod daemon;
 mod env;
 mod metadata;
 mod owner;
@@ -36,57 +33,53 @@ use clap::{Parser, Subcommand};
 
 const PID1_STDOUT: &str = "/proc/1/fd/1";
 
-/// CLI entrypoint. Parsed by clap from command-line arguments.
 #[derive(Parser)]
 #[command(
     name = "sagemaker-ssh",
     version,
-    about = "SSH daemon for SageMaker containers"
+    about = "SSH into a SageMaker Studio container over SSM Session Manager"
 )]
 struct Cli {
     #[command(subcommand)]
     command: Commands,
 }
 
-/// Top-level subcommands matching the daemon lifecycle phases.
+// Doc comments on the variants and fields below are the `--help` text.
 #[derive(Subcommand)]
 enum Commands {
     /// Configure sshd, SSM agent, and sudoers (no network, no apt)
     Configure,
-    /// Set the SSH owner identity (idempotent, first-writer-wins)
+    /// Write the owner file if it does not exist (the first value written stays)
     SetOwner {
-        /// Owner identifier written to the SSHOwner tag (e.g. "jane.doe")
+        /// Owner identifier for the SSHOwner tag (e.g. "jane.doe")
         user_id: String,
     },
-    /// Start sshd + SSM agent (blocks until signal). Region comes from
-    /// AWS_REGION, then AWS_DEFAULT_REGION, then us-west-2 with a warning.
+    /// Start sshd and the SSM agent, and block until a signal. The region
+    /// comes from AWS_REGION, then AWS_DEFAULT_REGION, then us-west-2 with a
+    /// warning.
     Start {
-        /// Owner identifier to tag the SSM activation with (free-form string,
-        /// e.g. "jane.doe"). Overrides the file at
-        /// `/home/sagemaker-user/.sm-ssh-owner` when set. Pass it from the
-        /// lifecycle configuration script so the daemon does not depend on
-        /// read visibility between the sagemaker-user who wrote the file and
-        /// the root daemon that reads it.
+        /// Owner identifier for the SSHOwner tag (e.g. "jane.doe"). When set,
+        /// it overrides /home/sagemaker-user/.sm-ssh-owner. Pass it from the
+        /// lifecycle script, so the root daemon does not have to read a file
+        /// that sagemaker-user wrote.
         #[arg(long)]
         owner: Option<String>,
-        /// Redirect daemon stdout/stderr to PID 1 stdout after sudo/root
-        /// elevation so container log shipping can pick up runtime failures.
-        /// If the runtime denies /proc/1/fd/1, log a warning and keep the
-        /// inherited streams.
+        /// Send stdout and stderr to PID 1's stdout, which the container
+        /// runtime ships to its logs. If /proc/1/fd/1 cannot be opened, log a
+        /// warning and keep the inherited streams.
         #[arg(long)]
         log_to_container_stdout: bool,
     },
-    /// Stop sshd + SSM agent
+    /// Stop the daemon, the SSM agent, and sshd, and deregister the instance
     Stop,
-    /// Check daemon health (exit 0 = healthy, exit 1 = degraded); prints the
-    /// managed instance id when registered
+    /// Report sshd and SSM agent state and the managed instance ID. Exit 0
+    /// if both run, 1 if not
     Status,
 }
 
 fn main() {
     let cli = Cli::parse();
 
-    // Default to info level. Set RUST_LOG=sagemaker_ssh=debug for verbose output.
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::from_default_env().add_directive(
@@ -111,7 +104,6 @@ fn main() {
     }
 }
 
-/// Route each CLI subcommand to its implementation module.
 async fn dispatch(cli: Cli) -> Result<()> {
     match cli.command {
         Commands::Configure => configure::apply(),
@@ -130,13 +122,10 @@ async fn dispatch(cli: Cli) -> Result<()> {
     }
 }
 
-/// Best-effort redirect of this process's stdout and stderr to PID 1's stdout.
+/// Redirect stdout and stderr to PID 1's stdout, if the runtime allows it.
 ///
-/// SageMaker Studio already ships PID 1's stdout to CloudWatch. Opening the
-/// procfs fd from inside the root daemon works in some container runtimes, but
-/// SageMaker Studio can deny it even after sudo/root elevation. Keep startup
-/// non-fatal: the LCC-launched daemon inherits stdout/stderr that SageMaker
-/// already ships to the LCC CloudWatch stream.
+/// Studio can deny `/proc/1/fd/1` even to root. A failure is not fatal: the
+/// inherited streams already go to the lifecycle script's CloudWatch stream.
 fn redirect_stdio_to_container_stdout() {
     redirect_stdio_to_path_or_warn(PID1_STDOUT);
 }
@@ -161,11 +150,9 @@ fn redirect_stdio_to_path_or_warn(path: &str) -> bool {
     }
 }
 
-/// dup2 this process's stdout and stderr onto `path`. Stderr first: the
-/// failure warning in `redirect_stdio_to_path_or_warn` is emitted through
-/// tracing, whose fmt subscriber writes to stdout, so redirecting stderr
-/// first means a failed stdout dup2 leaves the warning on the original
-/// stdout stream that the LCC already ships to CloudWatch.
+/// `dup2` the file at `path` onto fds 2 and 1, stderr first. `tracing`
+/// writes to stdout, so if the stdout `dup2` fails, the warning about it
+/// still goes to the original stdout.
 fn redirect_stdio_to_path(path: &str) -> Result<()> {
     let target = open_redirect_target(path)?;
     nix::unistd::dup2_stderr(&target)
@@ -225,12 +212,10 @@ mod tests {
         }
     }
 
-    /// Child half of `log_redirection_redirects_process_stdio`. A no-op in
-    /// normal test runs; when the parent test re-executes this binary with
-    /// `SAGEMAKER_SSH_REDIRECT_TARGET` set, it runs `redirect_stdio_to_path`
-    /// against that target and writes marker lines through the process-global
-    /// stdout/stderr. Runs in a subprocess because dup2 onto fds 1 and 2
-    /// would clobber the test harness's own output streams in-process.
+    /// Child half of `log_redirection_redirects_process_stdio`; a no-op
+    /// unless `SAGEMAKER_SSH_REDIRECT_TARGET` is set. It runs in a
+    /// subprocess because `dup2` onto fds 1 and 2 would replace the test
+    /// harness's own output streams.
     #[test]
     fn redirect_stdio_child_writes_through_redirected_fds() {
         let Ok(target) = std::env::var("SAGEMAKER_SSH_REDIRECT_TARGET") else {
@@ -243,8 +228,6 @@ mod tests {
         std::io::stderr().flush().unwrap();
     }
 
-    /// End-to-end success path of `redirect_stdio_to_path`: after redirect,
-    /// the child's stdout and stderr writes must land in the target file.
     #[test]
     fn log_redirection_redirects_process_stdio() {
         let dir = tempfile::tempdir().unwrap();
@@ -278,8 +261,8 @@ mod tests {
         );
     }
 
-    /// A missing target path fails at open, before any dup2 touches the
-    /// real stdout/stderr, and must report false instead of aborting startup.
+    /// A missing path fails at `open`, before any `dup2`, so this is safe
+    /// to run in-process.
     #[test]
     fn log_redirection_failure_is_non_fatal() {
         let dir = tempfile::tempdir().unwrap();
