@@ -133,7 +133,7 @@ file through `pam_env` in `/etc/pam.d/sshd`.
 
 ### 2. Start it from a lifecycle configuration script
 
-Studio runs a [lifecycle configuration](https://docs.aws.amazon.com/sagemaker/latest/dg/studio-lcc.html)
+Studio runs a [lifecycle configuration](https://docs.aws.amazon.com/sagemaker/latest/dg/studio-lifecycle-configurations-create.html)
 script as `sagemaker-user` at each app start. Attach this one to the domain or
 the user profile:
 
