@@ -20,7 +20,7 @@ const OPERATION_TIMEOUT: Duration = Duration::from_secs(20);
 pub const DEFAULT_REGION: &str = "us-west-2";
 
 /// Build the daemon-wide `SdkConfig`. Called once per `start` invocation in
-/// `agent::run_daemon` and threaded into every subsequent AWS call (SSM
+/// `daemon::run_daemon` and threaded into every subsequent AWS call (SSM
 /// CreateActivation, SSM DeregisterManagedInstance, SageMaker DescribeDomain,
 /// STS GetCallerIdentity).
 ///
@@ -42,7 +42,7 @@ pub async fn load_sdk_config(region: &str) -> SdkConfig {
     // Marker for the container integration test: each `start` must emit this
     // exactly once. If it appears twice in a single run, an AWS call site has
     // regressed to building its own `SdkConfig` instead of taking the shared
-    // reference threaded from `agent::run_daemon`.
+    // reference threaded from `daemon::run_daemon`.
     tracing::info!(
         region = %region,
         marker = "shared_sdk_config_built",

@@ -44,7 +44,7 @@ pub const PID_FILE: &str = "/var/run/sagemaker-ssh.pid";
 /// How long `acquire` waits for a live previous daemon to exit after SIGTERM
 /// before escalating to SIGKILL. A replacement `start` and `stop` both use
 /// it, so neither kills a daemon that is still inside its own agent shutdown
-/// wait; `agent::stop_grace_exceeds_daemon_shutdown_budget` pins it above
+/// wait; `daemon::stop_grace_exceeds_daemon_shutdown_budget` pins it above
 /// the daemon's worst case.
 pub const DEFAULT_GRACE: Duration = Duration::from_secs(25);
 

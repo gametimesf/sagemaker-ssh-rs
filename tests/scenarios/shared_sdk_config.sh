@@ -1,6 +1,6 @@
 #!/bin/bash
 # Scenario: every AWS call site shares the single `SdkConfig` built in
-# `agent::run_daemon` after region detection. Each `start` must emit
+# `daemon::run_daemon` after region detection. Each `start` must emit
 # `marker="shared_sdk_config_built"` exactly once — duplicate emissions mean
 # a call site has regressed to constructing its own SDK config, which
 # re-walks the credential provider chain and rebuilds the HTTP client for

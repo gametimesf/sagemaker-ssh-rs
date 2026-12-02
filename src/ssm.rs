@@ -152,7 +152,7 @@ pub fn register_agent(activation_code: &str, activation_id: &str, region: &str) 
 /// Reuses the daemon's shared `SdkConfig`. On the success path that's the
 /// same config `create_activation` already used; on a pre-SSM error path
 /// (e.g. `sshd::start` failed) it's still the single config built in
-/// `agent::run_daemon` after region detection.
+/// `daemon::run_daemon` after region detection.
 pub async fn deregister_instance(sdk_config: &SdkConfig) {
     let registration_path = "/var/lib/amazon/ssm/registration";
     let instance_id = match std::fs::read_to_string(registration_path) {
@@ -202,7 +202,7 @@ pub async fn deregister_instance(sdk_config: &SdkConfig) {
 /// These tag keys must match the original sagemaker-ssh-helper tags exactly —
 /// laptop-side tooling filters by them. `pub(crate)` so the bridge test in
 /// this module's `tests` submodule can verify that the owner string emerging
-/// from `agent::resolve_owner_at` lands verbatim in the `SSHOwner` tag.
+/// from `daemon::resolve_owner_at` lands verbatim in the `SSHOwner` tag.
 pub(crate) fn build_ssm_tags(
     owner: &str,
     creator: &str,
@@ -270,7 +270,7 @@ mod tests {
         assert_eq!(find_value("SSHResourceName"), "default");
     }
 
-    /// Bridge test: prove the value resolved by `agent::resolve_owner_at`
+    /// Bridge test: prove the value resolved by `daemon::resolve_owner_at`
     /// lands verbatim in the `SSHOwner` SSM tag. The `--owner` CLI flag is
     /// the only signal laptop-side tooling has to find the instance; a
     /// silent corruption in the resolve→tag path would orphan SSH for that
@@ -279,7 +279,7 @@ mod tests {
     /// in isolation; this test ensures they remain composable.
     #[test]
     fn cli_owner_flag_lands_verbatim_in_ssh_owner_tag() {
-        let resolved = crate::agent::resolve_owner_at(
+        let resolved = crate::daemon::resolve_owner_at(
             Some("alice.example".to_string()),
             "/nonexistent/.sm-ssh-owner",
         )
@@ -308,7 +308,7 @@ mod tests {
         let path = dir.path().join(".sm-ssh-owner");
         std::fs::write(&path, "  bob.example  \n").unwrap();
 
-        let resolved = crate::agent::resolve_owner_at(None, path.to_str().unwrap())
+        let resolved = crate::daemon::resolve_owner_at(None, path.to_str().unwrap())
             .expect("file-backed resolve must succeed for valid content");
 
         let tags = build_ssm_tags(&resolved, "creator-arn", "0", "res-name", "res-arn")

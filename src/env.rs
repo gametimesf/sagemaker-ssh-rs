@@ -85,7 +85,7 @@ pub fn save_environment(path: &str) -> anyhow::Result<()> {
 /// it races concurrent `getenv` calls in multithreaded processes. Children
 /// that parent user sessions get the same override through their inherited
 /// environment via `Command::env` at the spawn sites (`agent_command` in
-/// agent.rs, `start_command` in sshd.rs).
+/// daemon.rs, `start_command` in sshd.rs).
 ///
 /// Values are double-quoted with newlines, carriage returns, and both quote
 /// characters stripped. pam_env strips one matching outer pair of `'..'` or

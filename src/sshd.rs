@@ -25,7 +25,7 @@ pub fn start() -> Result<()> {
 /// environment. PAM populates SSH shells from /etc/environment (which also
 /// carries START_SSH=false), but pinning the inherited env as well preserves
 /// the pre-edition-2024 behavior where the daemon set the variable
-/// process-wide before spawning anything; see `agent_command` in agent.rs
+/// process-wide before spawning anything; see `agent_command` in daemon.rs
 /// for the re-entry hazard this guards against.
 fn start_command() -> std::process::Command {
     let mut cmd = std::process::Command::new("service");

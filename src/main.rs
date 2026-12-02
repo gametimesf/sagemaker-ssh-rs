@@ -20,7 +20,7 @@
 // crate's safe wrappers; keep it that way.
 #![forbid(unsafe_code)]
 
-mod agent;
+mod daemon;
 mod aws;
 mod configure;
 mod env;
@@ -123,10 +123,10 @@ async fn dispatch(cli: Cli) -> Result<()> {
             if log_to_container_stdout {
                 redirect_stdio_to_container_stdout();
             }
-            agent::run_daemon(owner).await
+            daemon::run_daemon(owner).await
         }
-        Commands::Stop => agent::stop_all().await,
-        Commands::Status => agent::health_check(),
+        Commands::Stop => daemon::stop_all().await,
+        Commands::Status => daemon::health_check(),
     }
 }
 
