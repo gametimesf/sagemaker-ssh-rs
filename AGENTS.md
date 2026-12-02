@@ -65,9 +65,8 @@ Toolchain, musl target, and components are pinned in `rust-toolchain.toml`.
 
 ## Conventions
 
-- Names: `sshd`, `amazon-ssm-agent`, and `sagemaker-ssh start` are all
-  daemons. In this repository "the daemon" means `sagemaker-ssh start` only,
-  and "the agent" means `amazon-ssm-agent` only. Call `sshd` by its name.
+- "The daemon" is `sagemaker-ssh start`; "the agent" is `amazon-ssm-agent`
+  (names, not categories: both are daemons).
 - Smallest change that fully solves the task. Reuse what the module already
   has before adding a helper, and prefer deleting to adding.
 - New non-trivial logic (a branch, a parser, signal or lock handling) gets
