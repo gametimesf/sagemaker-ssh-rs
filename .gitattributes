@@ -1,0 +1,3 @@
+# Rendered and drawn diagram files: GitHub collapses them in diffs.
+docs/diagrams/*.svg linguist-generated=true
+docs/diagrams/*.excalidraw linguist-generated=true

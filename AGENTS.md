@@ -26,7 +26,7 @@ Toolchain, musl target, and components are pinned in `rust-toolchain.toml`.
 ## Layout
 
 - `src/main.rs` CLI and dispatch only. Behavior lives in the modules.
-- `src/agent.rs` daemon lifecycle. Read the module doc before touching the
+- `src/daemon.rs` daemon lifecycle. Read the module doc before touching the
   start sequence or cleanup; the ordering is load-bearing.
 - `src/configure.rs`, `env.rs`, `owner.rs`, `pidlock.rs`, `ssm.rs`,
   `metadata.rs`, `aws.rs`, `sshd.rs`, `tags.rs` each own one concern and
@@ -42,8 +42,9 @@ Toolchain, musl target, and components are pinned in `rust-toolchain.toml`.
   the client's keepalive tolerance (90 s today). The client decides that a
   connection is dead, never sshd.
 - `/etc/environment` is written at 0600 via tempfile + rename, never
-  truncate-in-place. `START_SSH` is always written `false` and pinned `false`
-  in every child, so an SSH login cannot start a second daemon.
+  truncate-in-place. `START_SSH` is always written `false` (SSH sessions read it) and
+  pinned `false` for the agent (SSM sessions inherit it), so a login cannot
+  start a second daemon.
 - Sudoers files go through `visudo -cf` on a tempfile before rename.
 - `pidlock` uses `flock` as the source of truth; the PID in the file is a
   hint for signaling only, values below 2 are never signaled, a PID is
@@ -65,6 +66,8 @@ Toolchain, musl target, and components are pinned in `rust-toolchain.toml`.
 
 ## Conventions
 
+- "The daemon" is `sagemaker-ssh start`; "the agent" is `amazon-ssm-agent`
+  (names, not categories: both are daemons).
 - Smallest change that fully solves the task. Reuse what the module already
   has before adding a helper, and prefer deleting to adding.
 - New non-trivial logic (a branch, a parser, signal or lock handling) gets

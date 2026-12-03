@@ -1,37 +1,29 @@
-//! SageMaker resource detection and IAM role resolution.
-//!
-//! Studio apps write `resource-metadata.json`; that is the only resource
-//! type this daemon runs in. The training, processing and transform probes
-//! the original `sm-init-ssm` script carried had no consumer and were
-//! removed.
-//!
-//! The IAM role resolution (`resolve_role_suffix`) reads the execution role
-//! from the same file, falling back to `DescribeDomain`.
+//! Studio's `resource-metadata.json`: the resource name and ARN for the
+//! tags, and the execution role for the activation (with `DescribeDomain`
+//! as the fallback). Only Studio apps are supported, so this is the only
+//! metadata source.
 
 use anyhow::Result;
 use aws_config::SdkConfig;
 use serde::Deserialize;
 
-/// Default path of the SageMaker Studio metadata file.
 pub const RESOURCE_METADATA_PATH: &str = "/opt/ml/metadata/resource-metadata.json";
 
-/// Detected SageMaker resource metadata.
+/// Values for the `SSHResourceName` and `SSHResourceArn` tags.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ResourceMetadata {
     pub resource_name: String,
     pub resource_arn: String,
 }
 
-/// Bundled output of `detect`: the resource we'll tag the SSM activation with,
-/// plus the raw parsed `resource-metadata.json` (if any) so a follow-up
-/// `resolve_role_suffix` call can reuse `ExecutionRoleArn` / `DomainId`
-/// without re-opening and re-parsing the same file.
+/// The result of `detect`. It keeps the parsed file, so that
+/// `resolve_role_suffix` does not read it a second time.
 #[derive(Debug)]
 pub struct Probe {
     pub resource: ResourceMetadata,
-    /// Parsed resource-metadata.json. `None` if the file is absent or
-    /// malformed. The "unknown" fallback may still leave this populated
-    /// when the file existed but did not yield a usable resource name.
+    /// `None` if the file is missing or not valid JSON. Can be `Some` when
+    /// `resource` is the "unknown" fallback: the file parsed but had no
+    /// resource name.
     pub resource_json: Option<ResourceMetadataJson>,
 }
 
@@ -47,18 +39,12 @@ pub struct ResourceMetadataJson {
     pub domain_id: Option<String>,
 }
 
-/// Probe SageMaker resource metadata at the default path.
 pub fn detect() -> Probe {
     detect_at(RESOURCE_METADATA_PATH)
 }
 
-/// Probe SageMaker resource metadata from `resource-metadata.json` at `path`,
-/// falling back to "unknown" when the file is missing, malformed, or has no
-/// resource name.
-///
-/// Reads the file exactly once. The parsed JSON is returned alongside the
-/// resolved `ResourceMetadata` so `resolve_role_suffix` can pull
-/// `ExecutionRoleArn` / `DomainId` out of it without reopening the file.
+/// Read `path`. The resource is "unknown" when the file is missing, is not
+/// valid JSON, or has no resource name.
 pub fn detect_at(path: &str) -> Probe {
     tracing::debug!("detecting SageMaker resource metadata");
 
@@ -88,49 +74,39 @@ pub fn detect_at(path: &str) -> Probe {
     }
 }
 
-/// Try to read and parse a JSON file. Distinguishes file-not-found (debug)
-/// from parse errors (warn) in logging.
+/// Read and parse a JSON file. A missing file is normal outside Studio and
+/// logs at debug; any other failure logs a warning.
 fn try_parse_file<T: serde::de::DeserializeOwned>(path: &str) -> Option<T> {
-    tracing::debug!("trying {path}");
+    tracing::debug!(path, "reading metadata file");
     let content = match std::fs::read_to_string(path) {
         Ok(c) => c,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            tracing::debug!("{path} not found, skipping");
+            tracing::debug!(path, "metadata file not found");
             return None;
         }
         Err(e) => {
-            tracing::warn!(error = %e, "failed to read {path}");
+            tracing::warn!(path, error = %e, "failed to read metadata file");
             return None;
         }
     };
     match serde_json::from_str(&content) {
         Ok(parsed) => Some(parsed),
         Err(e) => {
-            tracing::warn!(error = %e, "malformed JSON in {path}");
+            tracing::warn!(path, error = %e, "metadata file is not valid JSON");
             None
         }
     }
 }
 
-/// Resolve the IAM role suffix for SSM activation.
-///
-/// Fallback chain:
-///   1. `ExecutionRoleArn` from the already-parsed resource-metadata.json
-///   2. `DescribeDomain` API call to get the domain's default execution role
-///
-/// Returns the role suffix (everything after `role/` in the ARN), not a full ARN.
-///
-/// `parsed` is the JSON returned by `detect_at`, threaded through
-/// rather than re-read from disk. `sdk_config` is the daemon-wide config so
-/// the optional `DescribeDomain` call shares a credential provider chain and
-/// HTTP client with `ssm::create_activation` and `ssm::deregister_instance`.
+/// The role for `CreateActivation`, as a name with path (see
+/// `aws::role_suffix_from_arn`). From `ExecutionRoleArn` in the metadata
+/// file, else from the domain's defaults through `DescribeDomain`.
 pub async fn resolve_role_suffix(
     sdk_config: &SdkConfig,
     parsed: Option<&ResourceMetadataJson>,
 ) -> Result<String> {
     tracing::debug!("resolving IAM role suffix for SSM activation");
 
-    // 1. ExecutionRoleArn from the parsed JSON (single read, reused here)
     if let Some(meta) = parsed {
         if let Some(role) = meta.execution_role_arn.as_deref().filter(|s| !s.is_empty()) {
             let suffix =
@@ -141,7 +117,6 @@ pub async fn resolve_role_suffix(
         tracing::debug!("ExecutionRoleArn not found in resource-metadata.json");
     }
 
-    // 2. Try describe-domain API (Studio-specific fallback)
     let domain_id = parsed.and_then(|m| m.domain_id.as_deref());
     if let Some(domain_id) = domain_id {
         if let Some(suffix) = try_describe_domain(sdk_config, domain_id).await {
@@ -160,13 +135,8 @@ pub async fn resolve_role_suffix(
     ))
 }
 
-/// Try to get the execution role from the `SageMaker` domain via `DescribeDomain`.
-///
-/// Uses the `aws-sdk-sagemaker` crate instead of shelling out to the `aws` CLI.
-/// Shelling out would reintroduce the runtime CLI dependency the Rust rewrite
-/// was meant to eliminate (`aws-cli` is not guaranteed present in every
-/// `SageMaker` container image, and version drift between the bundled CLI and
-/// the actual API shape is a known source of breakage).
+/// The domain's default execution role: the user-profile default, else the
+/// space default. `None` on any failure.
 async fn try_describe_domain(sdk_config: &SdkConfig, domain_id: &str) -> Option<String> {
     tracing::debug!(domain_id, "calling sagemaker DescribeDomain via SDK");
 
@@ -180,9 +150,6 @@ async fn try_describe_domain(sdk_config: &SdkConfig, domain_id: &str) -> Option<
         }
     };
 
-    // Prefer DefaultUserSettings.ExecutionRole (the role attached to user
-    // profiles), falling back to DefaultSpaceSettings.ExecutionRole if the
-    // domain only defines space defaults.
     let role_arn = resp
         .default_user_settings()
         .and_then(|s| s.execution_role())
@@ -271,8 +238,6 @@ mod tests {
             probe.resource.resource_name, "unknown",
             "empty name should fall through to unknown"
         );
-        // The JSON existed and parsed; the role resolver still gets to inspect
-        // it for ExecutionRoleArn / DomainId on the "unknown" path.
         assert!(probe.resource_json.is_some());
     }
 
@@ -326,7 +291,6 @@ mod tests {
 
     #[test]
     fn execution_role_extracted_from_metadata_json() {
-        // Test the JSON struct deserialization for ExecutionRoleArn
         let json = r#"{"ExecutionRoleArn": "arn:aws:iam::123:role/service-role/SageMaker"}"#;
         let parsed: ResourceMetadataJson = serde_json::from_str(json).unwrap();
         assert_eq!(
@@ -334,7 +298,6 @@ mod tests {
             Some("arn:aws:iam::123:role/service-role/SageMaker")
         );
 
-        // Verify role_suffix_from_arn works on it
         let suffix =
             crate::aws::role_suffix_from_arn(parsed.execution_role_arn.as_ref().unwrap()).unwrap();
         assert_eq!(suffix, "service-role/SageMaker");
@@ -344,16 +307,14 @@ mod tests {
     fn execution_role_empty_string_treated_as_missing() {
         let json = r#"{"ExecutionRoleArn": ""}"#;
         let parsed: ResourceMetadataJson = serde_json::from_str(json).unwrap();
-        // Empty string should be treated as absent by resolve_role_suffix
+        // Parses as Some(""); resolve_role_suffix treats it as absent.
         assert_eq!(parsed.execution_role_arn.as_deref(), Some(""));
-        // The resolve function filters with !role.is_empty()
     }
 
     #[test]
     fn detect_with_paths_uses_arn_default_when_missing() {
         let dir = tempfile::tempdir().unwrap();
         let resource_path = dir.path().join("resource-metadata.json");
-        // ResourceName present but no ResourceArn
         std::fs::write(&resource_path, r#"{"ResourceName": "my-app"}"#).unwrap();
 
         let probe = detect_at(resource_path.to_str().unwrap());
@@ -364,11 +325,6 @@ mod tests {
         );
     }
 
-    /// Regression guard: `detect_at` must hand back the parsed JSON so
-    /// `resolve_role_suffix` can reach `ExecutionRoleArn` and `DomainId`
-    /// without re-opening the file. If a future refactor drops the
-    /// `resource_json` field, the role resolver would silently regress to
-    /// either the env-var-only path or a second read of the same file.
     #[test]
     fn detect_with_paths_returns_parsed_json_for_role_resolution() {
         let dir = tempfile::tempdir().unwrap();
